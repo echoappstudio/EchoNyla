@@ -79,6 +79,7 @@ struct FilesToolbar: View {
                     }
                     .buttonStyle(.plain)
                     .help("Clear")
+                    .accessibilityLabel("Clear")
                 }
             }
             .font(.system(size: 12.5))

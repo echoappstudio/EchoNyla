@@ -2448,8 +2448,8 @@ final class AppModel {
         reorganizeGroups = []
         reorganizeDuplicates = []
         reorganizeStatus = .idle
-        statusMessage = failed == 0 ? "Put back \(undone) changes."
-            : "Put back \(undone) changes. \(failed) couldn't be put back: those files had been moved or replaced since."
+        statusMessage = failed == 0 ? "Put back \(Self.count(undone, "change"))."
+            : "Put back \(Self.count(undone, "change")). \(failed) couldn't be put back: those files had been moved or replaced since."
     }
 
     /// Every file under `sources`, leaving out protected folders (Never Touch, never looked inside),

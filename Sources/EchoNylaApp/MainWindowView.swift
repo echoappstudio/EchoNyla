@@ -556,7 +556,7 @@ struct CleanUpTab: View {
                 SummaryTile(count: model.cleanupRows(in: bucket).count, label: bucket.title.lowercased())
             }
             if !model.trashRows.isEmpty {
-                SummaryTile(count: model.trashRows.count, label: "installers")
+                SummaryTile(count: model.trashRows.count, label: "clutter")
             }
             Spacer(minLength: 0)
         }
@@ -1008,6 +1008,11 @@ struct NeverTouchCard: View {
                     HStack(spacing: 8) {
                         folderIcon
                         Text(URL(fileURLWithPath: path).lastPathComponent)
+                        // Renamed, moved or on a disk that isn't connected: this entry protects nothing now.
+                        if !FileManager.default.fileExists(atPath: path) {
+                            Caption("Not found")
+                                .help("This folder was moved or renamed, or its disk isn't connected, so nothing is protected by it now. Remove it and add the folder again.")
+                        }
                         Caption(shortPath(path))
                             .lineLimit(1)
                             .truncationMode(.head)

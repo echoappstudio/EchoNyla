@@ -112,7 +112,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSDraggingDestinat
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.image = MenuBarGlyph.image()
-            button.toolTip = "EchoNyla — click to open, or drop files here"
+            button.toolTip = "EchoNyla: click to open, or drop files here"
             button.target = self
             button.action = #selector(togglePanel)
             // Files can be dropped straight onto the menu-bar icon.

@@ -128,6 +128,8 @@ struct ActivityRunsCard: View {
         var parts: [String] = []
         if run.moved > 0 { parts.append("moved \(run.moved)") }
         if run.renamed > 0 { parts.append("renamed \(run.renamed)") }
+        // Some were undone one by one: Undo All puts back only the rest.
+        if run.undoable < run.moved + run.renamed { parts.append("\(run.undoable) left to undo") }
         let when = run.date.formatted(date: .abbreviated, time: .shortened)
         return (parts.isEmpty ? "" : parts.joined(separator: ", ").capitalizedFirst + " · ") + when
     }

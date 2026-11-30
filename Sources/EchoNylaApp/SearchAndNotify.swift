@@ -98,12 +98,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         switch entry.kind {
         case .suggested:
             content.title = entry.destinationName.map { "Move to \($0)?" } ?? "A new file has a suggestion"
-            content.categoryIdentifier = suggestedCategory
+            // A new name with no folder has nothing to move to: no Move button, a click opens the panel.
+            if entry.destinationID != nil { content.categoryIdentifier = suggestedCategory }
         default:
             content.title = "Moved to \(entry.destinationName ?? "a folder")"
             content.categoryIdentifier = movedCategory
         }
-        content.body = "\(entry.fileName) — \(entry.detail)"
+        content.body = "\(entry.fileName): \(entry.detail)"
         content.userInfo = ["entry": entry.id.uuidString]
         let request = UNNotificationRequest(identifier: entry.id.uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in }
