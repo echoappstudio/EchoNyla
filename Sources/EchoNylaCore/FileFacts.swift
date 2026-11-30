@@ -103,11 +103,12 @@ public struct FileFacts: Equatable, Sendable {
         if let language { lines.append("Language: \(language)") }
         let cleanText = TextTools.collapseWhitespace(text)
         if !cleanText.isEmpty {
-            lines.append("Text inside the file (start): \(TextTools.redactLongNumbers(String(cleanText.prefix(textLimit))))")
+            // Numbers are hidden before the text is cut, so a card number at the cut can't keep half its digits.
+            lines.append("Text inside the file (start): \(String(TextTools.redactLongNumbers(cleanText).prefix(textLimit)))")
         }
         let cleanSpeech = TextTools.collapseWhitespace(speech)
         if !cleanSpeech.isEmpty {
-            lines.append("Spoken in the first minute: \(TextTools.redactLongNumbers(String(cleanSpeech.prefix(textLimit))))")
+            lines.append("Spoken in the first minute: \(String(TextTools.redactLongNumbers(cleanSpeech).prefix(textLimit)))")
         }
         return lines.joined(separator: "\n")
     }
@@ -127,12 +128,17 @@ public enum TextTools {
     }
 
     /// Hides account, card, phone and ID numbers so they never reach the model: a run of 5 or more
-    /// digits, or digits broken up by spaces, dashes, dots, slashes or brackets ("4111 1111 1111 1111",
+    /// digits, or digits broken up by spaces, dashes, dots, slashes, underscores or brackets ("4111 1111 1111 1111",
     /// "123-45-6789", "(555) 123-4567") that come to 9 or more in all, become # signs. Dates
     /// ("2026-11-29") and amounts ("1,234.56") stay. Digits in any script count.
     public static func redactLongNumbers(_ text: String, minimumRun: Int = 5, minimumSpread: Int = 9) -> String {
         let characters = Array(text)
-        let separators: Set<Character> = [" ", "-", ".", "/", "(", ")", "\u{2010}", "\u{2011}", "\u{2013}", "\u{00A0}"]
+        // Spaces of any width (no-break, thin, figure, ideographic) and dashes of any kind (figure,
+        // en, em, minus, full-width), so "4111 1111 1111 1111" with thin spaces or em dashes is one number.
+        let spaces: Set<Character> = [" ", "\u{00A0}", "\u{2007}", "\u{2009}", "\u{202F}", "\u{3000}"]
+        let dashes: Set<Character> = ["-", "\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2212}", "\u{FF0D}"]
+        let closing: Set<Character> = [")", "\u{FF09}"]
+        let separators = spaces.union(dashes).union(closing).union([".", "/", "(", "_", "\u{FF0E}", "\u{FF0F}", "\u{FF08}"])
         // A digit with a mark on it ("4" plus an accent) or a superscript is still a digit.
         func isDigit(_ character: Character) -> Bool {
             guard let first = character.unicodeScalars.first else { return false }
@@ -146,7 +152,7 @@ public enum TextTools {
                 index += 1
                 continue
             }
-            // The whole number: digit groups joined by at most two separators in a row.
+            // The whole number: digit groups joined by at most three separators in a row.
             var cursor = index, end = index, digits = 0, run = 0, longestRun = 0
             var groups: [Int] = []
             while cursor < characters.count {
@@ -160,17 +166,20 @@ public enum TextTools {
                     continue
                 }
                 var gap = cursor
-                while gap < characters.count, gap - cursor < 2, separators.contains(characters[gap]) { gap += 1 }
+                while gap < characters.count, gap - cursor < 3, separators.contains(characters[gap]) { gap += 1 }
                 guard gap > cursor, gap < characters.count, isDigit(characters[gap]) else { break }
-                // A plain space joins only groups of the same size ("4111 1111", "06 12"), or follows a
-                // bracket ("(555) 123"): a column of amounts ("12.50 3.25 8.99") is separate numbers.
-                let between = characters[cursor..<gap]
-                if between.allSatisfy({ $0 == " " || $0 == "\u{00A0}" }) {
+                // A plain space joins groups of the same size ("4111 1111", "06 12") or of two to four
+                // digits ("415 555 0123", "123 45 6789"), or follows a bracket ("(555) 123"): a column of
+                // amounts ("12.50 3.25 8.99") is separate numbers.
+                let between = Array(characters[cursor..<gap])
+                if between.allSatisfy({ spaces.contains($0) }) {
                     var next = gap
                     while next < characters.count, isDigit(characters[next]) { next += 1 }
-                    guard run >= 2, next - gap == run else { break }
-                } else if between.contains(" ") || between.contains("\u{00A0}"), !between.contains(")") {
-                    break
+                    let following = next - gap
+                    guard run >= 2, following == run || ((2...4).contains(run) && (2...4).contains(following)) else { break }
+                } else if between.contains(where: { spaces.contains($0) }), !between.contains(where: { closing.contains($0) }) {
+                    // A dash with a space on each side ("4111 - 1111") joins like a dash.
+                    guard between.count == 3, spaces.contains(between[0]), dashes.contains(between[1]), spaces.contains(between[2]) else { break }
                 }
                 run = 0
                 cursor = gap
@@ -206,6 +215,8 @@ public enum TextTools {
             // Joiners stay: emoji like 👨‍👩‍👧 and Persian or Indic names need them.
             if scalar == "\u{200C}" || scalar == "\u{200D}" { kept.append(scalar); continue }
             if CharacterSet.controlCharacters.contains(scalar) { continue }
+            // Hangul fillers and the blank Braille cell count as letters but show nothing.
+            if ["\u{115F}", "\u{1160}", "\u{3164}", "\u{FFA0}", "\u{2800}"].contains(scalar) { continue }
             kept.append(scalar)
         }
         return String(kept)
@@ -244,7 +255,10 @@ public enum TextTools {
     public static func host(fromWhereFrom value: String) -> String? {
         guard let components = URLComponents(string: value.trimmingCharacters(in: .whitespaces)),
               let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              var host = components.host?.lowercased(), !host.isEmpty else { return nil }
+              var host = components.host?.lowercased(), !host.isEmpty,
+              // The host comes back decoded: "%0A" would put a line break in the prompt.
+              host.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || ".-_:[]".unicodeScalars.contains($0) })
+        else { return nil }
         if host.hasPrefix("www.") { host.removeFirst(4) }
         return host
     }

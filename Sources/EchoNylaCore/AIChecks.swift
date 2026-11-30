@@ -85,7 +85,7 @@ public enum RenameCheck {
             stem = String(stem.dropLast(originalExtension.count + 1))
         }
         var kept = String.UnicodeScalarView()
-        for scalar in stem.unicodeScalars where !CharacterSet.controlCharacters.contains(scalar) && !forbidden.contains(scalar) {
+        for scalar in TextTools.removingInvisibles(stem).unicodeScalars where !CharacterSet.controlCharacters.contains(scalar) && !forbidden.contains(scalar) {
             kept.append(scalar)
         }
         stem = String(kept)

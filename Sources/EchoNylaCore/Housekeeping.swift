@@ -154,7 +154,7 @@ public enum SetupSuggestions {
     /// The prompt for a drafted "What goes here" note: the folder's name and some of its file names.
     public static func notePrompt(folderName: String, fileNames: [String]) -> String {
         let names = fileNames.prefix(15).map { "- " + TextTools.redactLongNumbers(TextTools.promptLine($0)) }.joined(separator: "\n")
-        return "Folder: \(TextTools.redactLongNumbers(folderName))\nFiles in it:\n\(names)"
+        return "Folder: \(TextTools.redactLongNumbers(TextTools.promptLine(folderName)))\nFiles in it:\n\(names)"
     }
 
     /// A drafted note made safe to show: one line, no quotes, at most 120 characters, ending without

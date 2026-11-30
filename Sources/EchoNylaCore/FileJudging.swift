@@ -339,7 +339,7 @@ public enum FolderProfile {
     /// The question for a folder's note: what the sampled files are.
     public static func notePrompt(folderName: String, descriptions: [String]) -> String {
         let lines = descriptions.prefix(sampleSize).map { "- " + TextTools.redactLongNumbers(TextTools.promptLine($0)) }.joined(separator: "\n")
-        return "These files are in the folder \"\(TextTools.redactLongNumbers(folderName))\":\n\(lines)\n"
+        return "These files are in the folder \"\(TextTools.redactLongNumbers(TextTools.promptLine(folderName)))\":\n\(lines)\n"
             + "Write one short sentence saying what kind of files belong in this folder, using the specific names, "
             + "apps, companies or subjects they share. No more than 20 words. Answer with the sentence only."
     }

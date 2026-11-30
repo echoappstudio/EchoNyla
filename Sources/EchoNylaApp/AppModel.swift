@@ -2706,7 +2706,7 @@ final class AppModel {
             var line = "\(number + 1). \(TextTools.redactLongNumbers(TextTools.promptLine(url.lastPathComponent))) (\(facts.kind.label))"
             if let host = facts.downloadedFrom.first { line += ", from \(host)" }
             let text = TextTools.promptLine(facts.text)
-            if !text.isEmpty { line += ": " + TextTools.redactLongNumbers(String(text.prefix(140))) }
+            if !text.isEmpty { line += ": " + String(TextTools.redactLongNumbers(text).prefix(140)) }
             lines.append(line)
         }
         let prompt = "Files:\n" + lines.joined(separator: "\n")
