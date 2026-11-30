@@ -318,11 +318,13 @@ extension AppModel {
                   examples: [String], appleOnly: Bool = false) async -> Routed<ModelAnswer>? {
         // The same file (same contents, even after a move or rename) asked the same question with the
         // same model and effort: Claude's earlier answer is used, not paid for again.
-        let memoryKey = (!appleOnly && claudeAnswers) ? url.flatMap {
-            claudeMemoryKey(for: $0, question: [instructions, folderNames.joined(separator: "\u{1}"), currentFolderName ?? "",
-                                                examples.joined(separator: "\u{1}")])
-        } : nil
+        let question = [instructions, folderNames.joined(separator: "\u{1}"), currentFolderName ?? "", examples.joined(separator: "\u{1}")]
+        let memoryKey = (!appleOnly && claudeAnswers) ? url.flatMap { claudeMemoryKey(for: $0, question: question) } : nil
         if let memoryKey, let known = claudeAnswerMemory[memoryKey] { return known }
+        // What the key was made for, to check the answer against: the setup can change while the call
+        // is out, and the router may get a change a moment after this side has it.
+        let expectedModel = claudeModel
+        let expectedEffort = expectedModel.flatMap { ClaudeEffortCheck.check(claudeSettings.effort, for: $0).effortToSend?.rawValue }
         // JPEG or PNG bytes only when Claude will answer and can see pictures, made off the main thread.
         var bytes: ClaudePicture?
         if !appleOnly, claudeAnswers, claudeModel?.supportsPictures == true, PictureNeed.wantedOffDevice(prepared.facts),
@@ -338,7 +340,11 @@ extension AppModel {
         if appleOnly { return try? await apple.answer(input) }
         let router = router
         let answer = await routed(.file) { try await router.answer(input) }
-        if let memoryKey, let answer, answer.provenance.provider == .claude, answer.provenance.fallbackReason == nil {
+        // Kept only when it was made by the model and effort the key names, and nothing in the key
+        // (the file, the setup) changed while the call was out.
+        if let memoryKey, let answer, answer.provenance.provider == .claude, answer.provenance.fallbackReason == nil,
+           let expectedModel, answer.provenance.modelID == expectedModel.id, answer.provenance.effort == expectedEffort,
+           url.flatMap({ claudeMemoryKey(for: $0, question: question) }) == memoryKey {
             rememberClaudeAnswer(answer, key: memoryKey)
         }
         return answer

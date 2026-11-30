@@ -675,6 +675,18 @@ final class ClaudeRouterTests: XCTestCase {
         await router.noteKeyProblem(ClaudeFailure(kind: .overloaded))
         let still = await router.status
         XCTAssertEqual(still, .paused(.badKey, until: nil), "only key problems count")
+
+        // A new key: the old key's refusal is gone too, so Settings doesn't keep saying it was refused.
+        await router.update(settings: ClaudeSettings(isOn: true), key: ClaudeAPIKey("another-test-key-not-real"), models: [])
+        let failure = await router.lastFailure
+        XCTAssertNil(failure)
+        let fresh = await router.status
+        XCTAssertEqual(fresh, .needsSetup(.modelUnavailable))
+        // The same key again (a model list arriving) keeps what went wrong.
+        await router.noteKeyProblem(ClaudeFailure(kind: .forbidden, httpStatus: 403))
+        await router.update(settings: ClaudeSettings(isOn: true), key: ClaudeAPIKey("another-test-key-not-real"), models: ClaudeFixtures.models)
+        let kept = await router.lastFailure
+        XCTAssertEqual(kept?.kind, .forbidden)
     }
 
     func testANewKeyEndsATimedPause() async throws {

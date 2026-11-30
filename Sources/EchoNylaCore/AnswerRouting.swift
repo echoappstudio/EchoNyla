@@ -236,6 +236,8 @@ public actor ClaudeRouter: ModelAnswering {
             timeoutsInRow = 0
             // A new key is a fresh start (it may be another account, or one just topped up).
             if keyChanged || pause?.until == nil { pause = nil }
+            // What went wrong with the old key (refused, not allowed) says nothing about the new one.
+            if keyChanged { lastFailure = nil }
         }
     }
 
