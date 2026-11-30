@@ -165,6 +165,52 @@ public struct FileMoveService {
         return true
     }
 
+    /// Puts back a run's changes (`changes` in the order they happened), newest first, for Deep
+    /// Reorganize's Undo All. A change already put back by hand counts as undone, and so does a
+    /// change made after it to the same file (a later name or place it no longer has). A change
+    /// that can't be put back yet (moved or replaced since) is `left`, to try again, and so is
+    /// every older change that would take whatever now sits where that one has to put its file
+    /// back: that may be another file. `undone` holds the changes moved back now, `putBack` the
+    /// ones that were back already. `startedAt` (when the run began): a file made after it at the
+    /// old place is a new one, not the run's file put back by hand.
+    public func undoRun(_ changes: [FileMoveReceipt], startedAt: Date? = nil) -> (undone: [FileMoveReceipt], putBack: [FileMoveReceipt], left: [FileMoveReceipt]) {
+        enum Outcome { case undone, putBack, left }
+        var outcomes = [Outcome](repeating: .left, count: changes.count)
+        // Places a newer change that is left still has to put its file back into.
+        var needed: Set<String> = []
+        for index in changes.indices.reversed() {
+            let change = changes[index]
+            let place = change.movedURL.standardizedFileURL.path
+            if looksPutBack(change, changedAt: startedAt) {
+                outcomes[index] = .putBack
+            } else if needed.contains(place) && fileManager.fileExists(atPath: change.movedURL.path) {
+                needed.insert(change.originalURL.standardizedFileURL.path)
+            } else if (try? undo(change)) != nil {
+                outcomes[index] = .undone
+            } else {
+                needed.insert(change.originalURL.standardizedFileURL.path)
+            }
+        }
+        // A change left over whose file went back with the older change (moved, renamed, then moved
+        // back by hand under its first name) is done too.
+        for index in changes.indices where outcomes[index] == .left {
+            let from = changes[index].originalURL.standardizedFileURL.path
+            if let older = changes[..<index].lastIndex(where: { $0.movedURL.standardizedFileURL.path == from }),
+               outcomes[older] != .left, !fileManager.fileExists(atPath: changes[index].movedURL.path) {
+                outcomes[index] = .putBack
+            }
+        }
+        var undone: [FileMoveReceipt] = [], putBack: [FileMoveReceipt] = [], left: [FileMoveReceipt] = []
+        for (change, outcome) in zip(changes, outcomes) {
+            switch outcome {
+            case .undone: undone.append(change)
+            case .putBack: putBack.append(change)
+            case .left: left.append(change)
+            }
+        }
+        return (undone, putBack, left)
+    }
+
     public func undo(_ receipt: MoveBatchReceipt) throws {
         let result = undoAll(receipt)
         if let error = result.firstError { throw error }

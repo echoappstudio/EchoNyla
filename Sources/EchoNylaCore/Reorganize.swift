@@ -17,6 +17,55 @@ public enum ReorganizeScope {
             path == folder || path.hasPrefix(folder == "/" ? "/" : folder + "/")
         }
     }
+
+    /// Every file under `sources`, leaving out protected folders (Never Touch, never looked inside),
+    /// Sort-into folders (`targets`) inside them, hidden files, app bundles, partial downloads and
+    /// installers, and files already looked at (`reviewed`). At most `limit`. Files already looked
+    /// at don't count toward the limit, so a folder with more files than that gets further each run.
+    /// Also says how many protected folders and files, and how many files already looked at, were left out.
+    public static func files(in sources: [URL], protector: NeverTouch, targets: [String], reviewed: ReviewedFiles = ReviewedFiles(),
+                             limit: Int = fileLimit) -> (files: [URL], protected: Int, reviewed: Int) {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        var result: [URL] = []
+        var seen: Set<String> = []
+        var protected = 0
+        var skipped = 0
+        for source in sources {
+            let sourcePath = source.standardizedFileURL.path
+            if protector.isProtected(source, isFolder: true) {
+                protected += 1
+                continue
+            }
+            guard let walker = FileManager.default.enumerator(at: source, includingPropertiesForKeys: keys,
+                                                              options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            while let url = walker.nextObject() as? URL {
+                let path = url.standardizedFileURL.path
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                if values?.isDirectory == true {
+                    if protector.isProtected(url, isFolder: true) {
+                        protected += 1
+                        walker.skipDescendants()
+                    } else if path != sourcePath && targets.contains(path) {
+                        walker.skipDescendants()
+                    }
+                    continue
+                }
+                guard values?.isRegularFile == true, !AutoMovePolicy.isIgnored(fileName: url.lastPathComponent),
+                      seen.insert(path).inserted else { continue }
+                if protector.isProtected(url, isFolder: false) {
+                    protected += 1
+                    continue
+                }
+                if let key = ReviewedFiles.key(of: url), reviewed.contains(key) {
+                    skipped += 1
+                    continue
+                }
+                result.append(url.standardizedFileURL)
+                if result.count >= limit { return (result, protected, skipped) }
+            }
+        }
+        return (result, protected, skipped)
+    }
 }
 
 /// "About 25 minutes left", from how long the files so far took.
@@ -208,6 +257,13 @@ public struct ReviewedFiles: Codable, Equatable, Sendable {
 
     public static func key(path: String, size: Int64, modified: Date) -> String {
         "\(path)|\(size)|\(Int(modified.timeIntervalSince1970))"
+    }
+
+    /// The key for the file at `url` as it is now, or nil when it can't be read.
+    public static func key(of url: URL) -> String? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
+        return key(path: url.standardizedFileURL.path, size: Int64(values.fileSize ?? 0),
+                   modified: values.contentModificationDate ?? .distantPast)
     }
 
     public var count: Int { added.count }

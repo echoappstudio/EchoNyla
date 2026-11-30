@@ -1723,9 +1723,7 @@ final class AppModel {
     private(set) var reviewedCount = 0
 
     func reviewKey(_ url: URL) -> String? {
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
-        return ReviewedFiles.key(path: url.standardizedFileURL.path, size: Int64(values.fileSize ?? 0),
-                                 modified: values.contentModificationDate ?? .distantPast)
+        ReviewedFiles.key(of: url)
     }
 
     private func wasReviewed(_ url: URL) -> Bool {
@@ -1964,22 +1962,27 @@ final class AppModel {
         reorganizeStopped = false
         reorganizeCurrent = "Looking through the folders…"
         reorganizeStatus = .running
-        reorganizeRun = ReorganizeRun()
+        // A run cut short by quitting carries on in the same Undo All; otherwise this starts a new one.
+        if reorganizeRun?.wasCutShort != true { reorganizeRun = ReorganizeRun() }
+        reorganizeRun?.isFinished = false
         saveReorganizeRun()
+        // Files it already named, or that you approved or left as they are, aren't looked at again
+        // (and don't count toward the most files a run looks at).
+        let reviewed = reviewedFiles
         reorganizeTask = Task {
-            let (found, protected) = await Task.detached(priority: .utility) {
-                Self.reorganizeFiles(sources: sources, protector: checker, targets: targets)
+            let (files, protected, skipped) = await Task.detached(priority: .utility) {
+                ReorganizeScope.files(in: sources, protector: checker, targets: targets, reviewed: reviewed)
             }.value
             reorganizeProtected = protected
             rememberProtectedFolders(from: checker)
-            // Files it already named, or that you approved or left as they are, aren't looked at again.
-            let files = found.filter { !wasReviewed($0) }
-            reorganizeSkipped = found.count - files.count
+            reorganizeSkipped = skipped
             reorganizeQueue = reorganizeStopped ? [] : files
             reorganizeTotal = reorganizeQueue.count
             reorganizeSameSize = await Task.detached(priority: .utility) { Self.sharingSize(files) }.value
             reorganizeFingerprints = [:]
-            reorganizeLocations = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+            // Stopped before the first file: none of them was looked at, so none is trashed as a copy either.
+            reorganizeLocations = reorganizeStopped ? [:]
+                : Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
             reorganizeOrigins = [:]
             await runReorganizeQueue()
         }
@@ -2001,6 +2004,8 @@ final class AppModel {
     func stopReorganize() {
         guard isReorganizing else { return }
         reorganizeStopped = true
+        // The files it didn't get to aren't part of the run: no exact copy among them goes to the Trash.
+        for file in reorganizeQueue { reorganizeLocations[file.path] = nil }
         reorganizeQueue = []
         if reorganizeStatus == .paused, reorganizeTask == nil {
             reorganizeStatus = .running
@@ -2022,7 +2027,10 @@ final class AppModel {
             if fileManager.fileExists(atPath: file.path),
                !(await reorganize(file, prepared: await preparer.prepare(file, next: reorganizeQueue.first))) {
                 // Stopped while this file was with the model: the run finishes as asked, it doesn't pause.
-                if reorganizeStopped { break }
+                if reorganizeStopped {
+                    reorganizeLocations[file.path] = nil
+                    break
+                }
                 reorganizeQueue.insert(file, at: 0)
                 reorganizeStatus = .paused
                 statusMessage = "Deep Reorganize paused. \(aiUnavailableReason ?? "No AI model can answer right now.") Resume it once that's fixed."
@@ -2227,6 +2235,7 @@ final class AppModel {
         reorganizeCurrent = nil
         reorganizeTimeLeft = nil
         reorganizeStatus = .finished
+        reorganizeRun?.isFinished = true
         saveReorganizeRun()
         let run = reorganizeRun
         let trashed = run?.trashed ?? 0
@@ -2407,27 +2416,25 @@ final class AppModel {
     /// they're empty, and favorites it added are removed.
     func undoReorganizeRun() {
         guard var run = reorganizeRun, run.hasChanges, !isReorganizing else { return }
-        var undone = 0
-        var failed = 0
+        let result = mover.undoRun(run.changes, startedAt: run.started)
+        for receipt in result.undone.reversed() {
+            handledPaths.insert(receipt.originalURL.path)
+            historyUndone([receipt])
+            // A name put back: a move in Activity of this file finds it under that name again.
+            if receipt.originalURL.deletingLastPathComponent().path == receipt.movedURL.deletingLastPathComponent().path {
+                followNamePutBack(receipt)
+            }
+        }
+        historyUndone(result.putBack)
+        let undone = result.undone.count + result.putBack.count
+        let failed = result.left.count
         // Moves you approved on the Reorganize page were learned from; put back, they teach nothing.
         let folderIDs = Dictionary(favoriteURLs.map { ($0.value.path, $0.key) }, uniquingKeysWith: { first, _ in first })
         var unlearned: [(destinationID: String, fileName: String)] = []
-        for receipt in run.changes.reversed() {
-            do {
-                try mover.undo(receipt)
-                handledPaths.insert(receipt.originalURL.path)
-                historyUndone([receipt])
-                let folder = receipt.movedURL.deletingLastPathComponent().standardizedFileURL.path
-                if folder != receipt.originalURL.deletingLastPathComponent().standardizedFileURL.path, let id = folderIDs[folder] {
-                    unlearned.append((id, receipt.movedURL.lastPathComponent))
-                }
-                // A name put back: a move in Activity of this file finds it under that name again.
-                if receipt.originalURL.deletingLastPathComponent().path == receipt.movedURL.deletingLastPathComponent().path {
-                    followNamePutBack(receipt)
-                }
-                undone += 1
-            } catch {
-                failed += 1
+        for receipt in result.undone + result.putBack {
+            let folder = receipt.movedURL.deletingLastPathComponent().standardizedFileURL.path
+            if folder != receipt.originalURL.deletingLastPathComponent().standardizedFileURL.path, let id = folderIDs[folder] {
+                unlearned.append((id, receipt.movedURL.lastPathComponent))
             }
         }
         let kept = LearningRecord.forgetting(learning, undone: unlearned)
@@ -2435,13 +2442,27 @@ final class AppModel {
             learning = kept
             persist(learning, key: Keys.learning)
         }
-        for folder in run.createdFolders.reversed() { removeFolderIfEmpty(folder) }
+        // A folder it made stays while a change still to put back needs it.
+        let needed = run.createdFolders.filter { folder in
+            result.left.contains { ReorganizeScope.isInside($0.originalURL.deletingLastPathComponent().path, any: [folder.path]) }
+        }
+        for folder in run.createdFolders.reversed() where !needed.contains(folder) { removeFolderIfEmpty(folder) }
         let added = Set(run.addedFavoriteIDs)
         if !added.isEmpty {
             favoriteFolders.removeAll { added.contains($0.id) }
             persist(favoriteFolders, key: Keys.folders)
         }
-        run.isUndone = true
+        // What couldn't be put back yet (moved or replaced since) stays, so Undo All can try again
+        // once it's free (after you undo the newer change in Activity, or move the file back).
+        run.changes = result.left
+        run.createdFolders = needed
+        run.addedFavoriteIDs = []
+        run.trashed = result.left.filter { $0.movedURL.path.contains("/.Trash/") }.count
+        run.renamed = result.left.filter {
+            $0.originalURL.deletingLastPathComponent().path == $0.movedURL.deletingLastPathComponent().path
+        }.count
+        run.moved = result.left.count - run.renamed - (run.trashed ?? 0)
+        run.isUndone = result.left.isEmpty
         run.save()
         reorganizeRun = run
         reorganizeItems = []
@@ -2449,49 +2470,7 @@ final class AppModel {
         reorganizeDuplicates = []
         reorganizeStatus = .idle
         statusMessage = failed == 0 ? "Put back \(Self.count(undone, "change"))."
-            : "Put back \(Self.count(undone, "change")). \(failed) couldn't be put back: those files had been moved or replaced since."
-    }
-
-    /// Every file under `sources`, leaving out protected folders (Never Touch, never looked inside),
-    /// Sort-into folders (`targets`) inside them, hidden files, app bundles, partial downloads and
-    /// installers. At most `ReorganizeScope.fileLimit`. Also says how many protected folders and
-    /// files were left out.
-    nonisolated private static func reorganizeFiles(sources: [URL], protector: NeverTouch, targets: [String]) -> (files: [URL], protected: Int) {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
-        var result: [URL] = []
-        var seen: Set<String> = []
-        var protected = 0
-        for source in sources {
-            let sourcePath = source.standardizedFileURL.path
-            if protector.isProtected(source, isFolder: true) {
-                protected += 1
-                continue
-            }
-            guard let walker = FileManager.default.enumerator(at: source, includingPropertiesForKeys: keys,
-                                                              options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
-            while let url = walker.nextObject() as? URL {
-                let path = url.standardizedFileURL.path
-                let values = try? url.resourceValues(forKeys: Set(keys))
-                if values?.isDirectory == true {
-                    if protector.isProtected(url, isFolder: true) {
-                        protected += 1
-                        walker.skipDescendants()
-                    } else if path != sourcePath && targets.contains(path) {
-                        walker.skipDescendants()
-                    }
-                    continue
-                }
-                guard values?.isRegularFile == true, !AutoMovePolicy.isIgnored(fileName: url.lastPathComponent),
-                      seen.insert(path).inserted else { continue }
-                if protector.isProtected(url, isFolder: false) {
-                    protected += 1
-                    continue
-                }
-                result.append(url.standardizedFileURL)
-                if result.count >= ReorganizeScope.fileLimit { return (result, protected) }
-            }
-        }
-        return (result, protected)
+            : "Put back \(Self.count(undone, "change")). \(failed) couldn't be put back yet: those files had been moved or replaced since. Undo All tries them again."
     }
 
     nonisolated private static func mostCommonParent(_ files: [URL]) -> URL? {
