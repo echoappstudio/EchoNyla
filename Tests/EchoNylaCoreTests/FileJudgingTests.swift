@@ -296,6 +296,14 @@ final class FileJudgingTests: XCTestCase {
         XCTAssertEqual(FolderCheck.verdict(currentFolderID: "a", decision: decision("b", confident: true)), .move(to: "b"))
         XCTAssertEqual(FolderCheck.verdict(currentFolderID: "a", decision: decision("b", confident: false)), .maybe(to: "b"))
         XCTAssertEqual(FolderCheck.verdict(currentFolderID: "a", decision: decision(nil, confident: false)), .fitsNothing)
+        // You undid that move by itself once: the next check doesn't make it again, it waits for you.
+        let no = LearningNo(destinationID: "b", fileName: "Acme brief.pdf", host: nil)
+        XCTAssertEqual(FolderCheck.verdict(currentFolderID: "a", decision: decision("b", confident: true), fileName: "Acme brief.pdf",
+                                           nos: [no]), .maybe(to: "b"))
+        XCTAssertEqual(FolderCheck.verdict(currentFolderID: "a", decision: decision("b", confident: true), fileName: "Globex plan.pdf",
+                                           nos: [no]), .move(to: "b"))
+        XCTAssertEqual(FolderCheck.verdict(currentFolderID: "b", decision: decision("b", confident: true), fileName: "Acme brief.pdf",
+                                           nos: [no]), .belongs)
     }
 
     func testRunsGroupChangesForUndoAll() {

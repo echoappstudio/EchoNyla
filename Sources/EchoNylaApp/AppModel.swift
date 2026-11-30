@@ -1648,7 +1648,8 @@ final class AppModel {
                 preparer.update(readContents: readContents, seesPictures: picturesWanted())
                 let prepared = await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil)
                 guard !Task.isCancelled, let judged = await judge(file, prepared: prepared, currentFolderName: folder.name) else { continue }
-                switch FolderCheck.verdict(currentFolderID: id, decision: judged) {
+                switch FolderCheck.verdict(currentFolderID: id, decision: judged, fileName: file.lastPathComponent,
+                                           host: DownloadSource.hosts(at: file).first, nos: learningNos) {
                 case .move(let target) where autoMove:
                     let detail = "Didn't fit \(folder.name). \(judged.decision.reason)"
                     if let entryID = performMove(file, to: target, kind: .autoMoved, detail: detail, ai: judged.decision, enrich: false,
@@ -1700,7 +1701,9 @@ final class AppModel {
         guard let folderURL = resolvedURL(for: finding.folderID) else { return }
         let access = folderURL.startAccessingSecurityScopedResource()
         defer { if access { folderURL.stopAccessingSecurityScopedResource() } }
-        performMove(finding.url, to: destinationID, kind: .moved, detail: "Your choice after a folder check", ai: nil, enrich: false)
+        // Not moved (the file was moved or deleted since): nothing to learn from.
+        guard performMove(finding.url, to: destinationID, kind: .moved, detail: "Your choice after a folder check", ai: nil,
+                          enrich: false) != nil else { return }
         remember(fileName: finding.url.lastPathComponent, destinationID: destinationID)
     }
 
@@ -2084,7 +2087,10 @@ final class AppModel {
         guard fileManager.fileExists(atPath: file.path) else { return true }
         let decision = judged.decision
         var current = file
+        // A move like one you undid before waits for you.
         if autoMove, decision.isConfident, let id = decision.destinationID, let folder = resolvedURL(for: id),
+           !LearningNo.holdsBack(fileName: current.lastPathComponent, host: DownloadSource.hosts(at: current).first,
+                                 destinationID: id, nos: learningNos),
            let moved = reorganizeMove(current, into: folder) {
             current = moved
             if judged.renamesByItself, let name = decision.proposedName, let newURL = reorganizeRename(current, to: name) {

@@ -558,10 +558,16 @@ public enum FolderCheckVerdict: Equatable, Sendable {
 }
 
 public enum FolderCheck {
-    public static func verdict(currentFolderID: String, decision: ModelDecision) -> FolderCheckVerdict {
+    /// `nos`: moves made by themselves that you undid. A file like one of them (`fileName`, `host`)
+    /// isn't moved there by itself again; it waits for you.
+    public static func verdict(currentFolderID: String, decision: ModelDecision, fileName: String = "", host: String? = nil,
+                               nos: [LearningNo] = []) -> FolderCheckVerdict {
         guard let named = decision.namedFolderID else { return .fitsNothing }
         if named == currentFolderID { return .belongs }
-        if decision.decision.isConfident, decision.decision.destinationID == named { return .move(to: named) }
+        if decision.decision.isConfident, decision.decision.destinationID == named {
+            if !nos.isEmpty, LearningNo.holdsBack(fileName: fileName, host: host, destinationID: named, nos: nos) { return .maybe(to: named) }
+            return .move(to: named)
+        }
         return .maybe(to: named)
     }
 }
