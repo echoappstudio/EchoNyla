@@ -233,6 +233,7 @@ public actor ClaudeRouter: ModelAnswering {
         if changed {
             epoch += 1
             badRequestsInRow = 0
+            timeoutsInRow = 0
             // A new key is a fresh start (it may be another account, or one just topped up).
             if keyChanged || pause?.until == nil { pause = nil }
         }
@@ -256,6 +257,7 @@ public actor ClaudeRouter: ModelAnswering {
     public func tryAgainNow() {
         pause = nil
         badRequestsInRow = 0
+        timeoutsInRow = 0
         epoch += 1
     }
 
@@ -265,6 +267,7 @@ public actor ClaudeRouter: ModelAnswering {
         lastFailure = nil
         testInFlight = false
         badRequestsInRow = 0
+        timeoutsInRow = 0
         epoch += 1
     }
 
@@ -421,12 +424,14 @@ public actor ClaudeRouter: ModelAnswering {
         let now = clock()
         if case .timedOut = failure.kind {
             timeoutsInRow += 1
-            guard timeoutsInRow >= Self.timeoutsBeforePause else {
-                endPause(testedBy: call)
-                return reason
-            }
+            // No reply says nothing about whether Claude works now: a pause being tested stays
+            // (the next item is the test again), rather than letting every file through at once.
+            guard timeoutsInRow >= Self.timeoutsBeforePause else { return reason }
             timeoutsInRow = 0
-            pause = ClaudePause(reason: reason, since: now, until: now.addingTimeInterval(Self.timeoutPause))
+            let newPause = ClaudePause(reason: reason, since: now, until: now.addingTimeInterval(Self.timeoutPause))
+            // A longer pause set while this call was out (a refused key, no credits) stays.
+            if let current = pause, current.since >= call.at, Self.lasts(current, longerThan: newPause) { return reason }
+            pause = newPause
             return reason
         }
         timeoutsInRow = 0

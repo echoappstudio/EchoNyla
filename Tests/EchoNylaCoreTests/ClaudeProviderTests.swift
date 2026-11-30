@@ -613,6 +613,48 @@ final class ClaudeRouterTests: XCTestCase {
         XCTAssertEqual(apple.calls, 3)
     }
 
+    func testASlowTestCallDoesntEndThePause() async throws {
+        let (router, transport, _, clock) = await makeRouter([.failure(.notConnectedToInternet), .failure(.timedOut)])
+        _ = try await router.answer(input)
+        clock.advance(601)
+        _ = try await router.answer(input)
+        let status = await router.status
+        XCTAssertEqual(status, .readyToTest(after: .unreachable), "no reply proves nothing: the next file is the test again")
+        transport.enqueue(good)
+        _ = try await router.answer(input)
+        let pause = await router.pause
+        XCTAssertNil(pause)
+    }
+
+    func testSlowRepliesDontShortenAKeyPause() async throws {
+        let (router, transport, _, _) = await makeHeldRouter()
+        let input = self.input
+        for _ in 0..<2 {
+            let call = Task { try await router.answer(input) }
+            try await transport.waitUntil(1)
+            transport.answer(0, with: .failure(.timedOut))
+            _ = try await call.value
+        }
+        let third = Task { try await router.answer(input) }
+        try await transport.waitUntil(1)
+        // The model list finds the key refused while the third slow call is out.
+        await router.noteKeyProblem(ClaudeFailure(kind: .badKey, httpStatus: 401))
+        transport.answer(0, with: .failure(.timedOut))
+        _ = try await third.value
+        let status = await router.status
+        XCTAssertEqual(status, .paused(.badKey, until: nil))
+    }
+
+    func testTryAgainResetsTheSlowReplyCount() async throws {
+        let (router, _, _, _) = await makeRouter([.failure(.timedOut), .failure(.timedOut), .failure(.timedOut)])
+        _ = try await router.answer(input)
+        _ = try await router.answer(input)
+        await router.tryAgainNow()
+        _ = try await router.answer(input)
+        let pause = await router.pause
+        XCTAssertNil(pause, "one slow reply after Try Again doesn't pause")
+    }
+
     func testBackOnlineEndsAnUnreachablePause() async throws {
         let (router, transport, _, _) = await makeRouter([.failure(.notConnectedToInternet)])
         _ = try await router.answer(input)
