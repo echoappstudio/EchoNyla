@@ -159,6 +159,9 @@ extension AppModel {
         guard claudeSettings.isOn != isOn else { return }
         claudeSettings.isOn = isOn
         if isOn, claudeKey == nil, claudeHasKey { loadClaudeKey() }
+        // A failed read says to click Refresh Models, which is hidden with Claude off; turning it back
+        // on reads the key again.
+        if !isOn { claudeKeyMessage = nil }
         saveClaudeSettings()
         // A list older than a day may name models that have since gone.
         if isOn, claudeKey != nil, claudeModels.isEmpty || ClaudeModelCache(models: claudeModels, fetchedAt: claudeModelsFetchedAt).isStale(now: Date()) {
@@ -199,7 +202,12 @@ extension AppModel {
             claudeHasKey = claudeKey != nil
             claudeKeyMessage = nil
             claudeModelsNote = nil
-            Task { await pushClaudeSettings() }
+            // Saving a key is the person acting on "Paste a new key": a pause for a refused key ends
+            // even when the same key is pasted again (say, after fixing it at Anthropic).
+            Task {
+                await router.tryAgainNow()
+                await pushClaudeSettings()
+            }
             refreshClaudeModels()
             return true
         } catch let failure as ClaudeKeychain.Failure {

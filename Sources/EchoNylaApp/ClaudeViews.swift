@@ -24,6 +24,8 @@ struct ModelProviderSettings: View {
             } else if model.claudeHasKey {
                 // A saved key stays visible, and removable, with Claude off.
                 savedKeyRow
+                // Remove Key can fail with Claude off too: say why rather than doing nothing.
+                if let message = model.claudeKeyMessage { ErrorLabel(message: message).font(.caption) }
             }
         }
     }
