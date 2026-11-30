@@ -150,14 +150,36 @@ public struct FileMoveService {
     }
 
     public func undo(_ receipt: MoveBatchReceipt) throws {
+        let result = undoAll(receipt)
+        if let error = result.firstError { throw error }
+    }
+
+    /// Puts back every move in the batch, newest first. A file that can't be put back (moved or
+    /// replaced since) doesn't stop the rest. Folders the batch made go once they're empty.
+    public func undoAll(_ receipt: MoveBatchReceipt) -> (undone: [FileMoveReceipt], failed: [FileMoveReceipt], firstError: Error?) {
+        var undone: [FileMoveReceipt] = []
+        var failed: [FileMoveReceipt] = []
+        var firstError: Error?
         for moveReceipt in receipt.moves.reversed() {
-            try undo(moveReceipt)
+            do {
+                try undo(moveReceipt)
+                undone.append(moveReceipt)
+            } catch {
+                failed.append(moveReceipt)
+                if firstError == nil { firstError = error }
+            }
         }
-        for folderURL in receipt.createdFolders.reversed() where fileManager.fileExists(atPath: folderURL.path) {
-            let contents = try fileManager.contentsOfDirectory(atPath: folderURL.path)
-            guard contents.isEmpty else { continue }
-            try fileManager.removeItem(at: folderURL)
-        }
+        for folderURL in receipt.createdFolders.reversed() { removeFolderIfEmpty(folderURL) }
+        return (undone, failed, firstError)
+    }
+
+    /// Removes a folder with nothing in it but Finder's hidden .DS_Store (Finder adds one just by
+    /// showing the folder, and it shouldn't keep a folder EchoNyla made).
+    public func removeFolderIfEmpty(_ folderURL: URL) {
+        guard fileManager.fileExists(atPath: folderURL.path),
+              let contents = try? fileManager.contentsOfDirectory(atPath: folderURL.path),
+              contents.allSatisfy({ $0 == ".DS_Store" }) else { return }
+        try? fileManager.removeItem(at: folderURL)
     }
 
     private func uniqueDestination(for sourceURL: URL, in folderURL: URL) -> URL {

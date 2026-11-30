@@ -245,4 +245,49 @@ final class FileMoveTests: XCTestCase {
             XCTAssertFalse(AutoMovePolicy.isPartialDownload(fileName: name), name)
         }
     }
+
+    func testActivityNeverCutsABatchInTwo() {
+        let run = UUID()
+        var list: [ActivityEntry] = []
+        // A 250-file batch, then 10 single changes: the whole batch stays for Undo All.
+        for number in 0..<250 {
+            list = ActivityEntry.adding(ActivityEntry(kind: .autoMoved, fileName: "\(number).pdf", detail: "", filePath: "/x/\(number).pdf",
+                                                      runID: run, runTitle: "Sorted"), to: list)
+        }
+        for number in 0..<10 {
+            list = ActivityEntry.adding(ActivityEntry(kind: .moved, fileName: "s\(number).pdf", detail: "", filePath: "/y/s\(number).pdf"), to: list)
+        }
+        XCTAssertEqual(list.filter { $0.runID == run }.count, 250)
+        XCTAssertEqual(list.count, 260)
+        // Once all of it is older than the newest 200, the batch goes as a whole, never partly.
+        for number in 0..<200 {
+            list = ActivityEntry.adding(ActivityEntry(kind: .moved, fileName: "n\(number).pdf", detail: "", filePath: "/z/n\(number).pdf"), to: list)
+        }
+        XCTAssertEqual(list.filter { $0.runID == run }.count, 0)
+        XCTAssertEqual(list.count, 200)
+    }
+
+    func testUndoingABatchKeepsGoingPastAFileThatCantGoBack() throws {
+        let box = try makeSandbox()
+        let mover = FileMoveService()
+        let made = box.destination.appendingPathComponent("New folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        var moves: [FileMoveReceipt] = []
+        for name in ["a.pdf", "b.pdf", "c.pdf"] {
+            let file = box.source.appendingPathComponent(name)
+            try Data(name.utf8).write(to: file)
+            moves.append(try mover.move(file, to: made))
+        }
+        // b.pdf was moved on since; Finder left its .DS_Store in the folder.
+        try FileManager.default.moveItem(at: moves[1].movedURL, to: box.root.appendingPathComponent("b.pdf"))
+        try Data().write(to: made.appendingPathComponent(".DS_Store"))
+
+        let result = mover.undoAll(MoveBatchReceipt(moves: moves, createdFolders: [made]))
+
+        XCTAssertEqual(result.undone, [moves[2], moves[0]])
+        XCTAssertEqual(result.failed, [moves[1]])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: box.source.appendingPathComponent("a.pdf").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: box.source.appendingPathComponent("c.pdf").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: made.path), "a folder with only .DS_Store left goes")
+    }
 }

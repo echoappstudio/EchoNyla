@@ -94,7 +94,8 @@ extension AppModel {
             // when you click Ask (each look is billed to your key).
             let appleOnly = paneUsesApple(url)
             guard appleOnly ? appleReady : aiReady, insight(for: url) == nil else { return }
-            if !appleOnly, claudeAnswers, paneAskedPath != url.path { return }
+            // Claude on counts even before its status has caught up (just after launch or a new key).
+            if !appleOnly, claudeAnswers || claudeSettings.isOn, paneAskedPath != url.path { return }
             paneAsking = true
             _ = await judge(url, facts: facts, appleOnly: appleOnly)
             guard !Task.isCancelled, previewURL == url else { return }

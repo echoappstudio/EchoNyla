@@ -391,7 +391,8 @@ struct ActivityTab: View {
                     }
                 }
             }
-            let recent = model.activity.filter { $0.kind != .suggested }
+            // The newest 200 are listed; a big batch keeps the rest for its Undo All.
+            let recent = Array(model.activity.lazy.filter { $0.kind != .suggested }.prefix(200))
             if recent.isEmpty {
                 Card {
                     VStack(alignment: .leading, spacing: 6) {

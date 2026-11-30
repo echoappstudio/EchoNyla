@@ -988,14 +988,17 @@ final class AppModel {
 
     func undoLastMove() {
         guard let receipt = lastMove else { return }
-        do {
-            try mover.undo(receipt)
-            for move in receipt.moves { handledPaths.insert(move.originalURL.path) }
-            markUndone(receipts: receipt.moves)
-            saveLastMove(nil)
+        // Every file that can go back goes back; one that can't (moved or replaced since) doesn't stop the rest.
+        let result = mover.undoAll(receipt)
+        for move in result.undone { handledPaths.insert(move.originalURL.path) }
+        markUndone(receipts: result.undone)
+        saveLastMove(nil)
+        if result.failed.isEmpty {
             statusMessage = "Move undone."
-        } catch {
-            userError = "Could not undo the last move: \(error.localizedDescription)"
+        } else if result.undone.isEmpty {
+            userError = "Could not undo the last move: \(result.firstError?.localizedDescription ?? "the files were moved or replaced since.")"
+        } else {
+            statusMessage = "Put back \(Self.count(result.undone.count, "file")). \(Self.count(result.failed.count, "file")) couldn't be put back: moved or replaced since."
         }
     }
 
@@ -3135,8 +3138,7 @@ final class AppModel {
     }
 
     private func removeFolderIfEmpty(_ url: URL) {
-        guard let contents = try? fileManager.contentsOfDirectory(atPath: url.path), contents.isEmpty else { return }
-        try? fileManager.removeItem(at: url)
+        mover.removeFolderIfEmpty(url)
     }
 
     func withAccess<T>(to url: URL, _ work: () throws -> T) rethrows -> T {

@@ -20,6 +20,15 @@ final class ClaudeModelTests: XCTestCase {
         XCTAssertNil(ClaudeFixtures.model("claude-lineless").line)
     }
 
+    func testADroppedConnectionIsOneFileNotAnOutage() {
+        // A connection that drops mid-call (stale Wi-Fi) sends that file to Apple, like no reply in time;
+        // being offline is still an outage.
+        XCTAssertEqual((ClaudeErrorClassifier.classify(transportError: URLError(.networkConnectionLost)) as? ClaudeFailure)?.kind, .timedOut)
+        XCTAssertEqual((ClaudeErrorClassifier.classify(transportError: URLError(.timedOut)) as? ClaudeFailure)?.kind, .timedOut)
+        XCTAssertEqual((ClaudeErrorClassifier.classify(transportError: URLError(.notConnectedToInternet)) as? ClaudeFailure)?.kind, .unreachable)
+        XCTAssertTrue(ClaudeErrorClassifier.classify(transportError: URLError(.cancelled)) is CancellationError)
+    }
+
     func testLinesInDisplayOrder() {
         XCTAssertEqual(ClaudeLines.available(in: ClaudeFixtures.models), ["haiku", "sonnet", "nova"])
         XCTAssertEqual(ClaudeLines.displayName("haiku"), "Haiku")

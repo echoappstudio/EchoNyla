@@ -235,11 +235,16 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         return changed ? result : nil
     }
 
-    /// Newest first, at most `limit` entries; a new suggestion replaces an older one for the same file.
+    /// Newest first, about `limit` entries; a new suggestion replaces an older one for the same file.
+    /// A batch is never cut in two: while any of its changes is among the newest `limit`, all of them
+    /// stay, however many, so Undo All puts back the whole batch. A batch goes only once all of it is older.
     public static func adding(_ entry: ActivityEntry, to list: [ActivityEntry], limit: Int = 200) -> [ActivityEntry] {
         var result = list.filter { !(entry.kind == .suggested && $0.kind == .suggested && $0.filePath == entry.filePath) }
         result.insert(entry, at: 0)
-        return Array(result.prefix(limit))
+        guard result.count > limit else { return result }
+        let newest = result.prefix(limit)
+        let keptRuns = Set(newest.compactMap(\.runID))
+        return Array(newest) + result.dropFirst(limit).filter { $0.runID.map(keptRuns.contains) ?? false }
     }
 }
 
