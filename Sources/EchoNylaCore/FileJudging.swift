@@ -67,10 +67,11 @@ public enum PictureNeed {
 
     /// Whether a picture also goes to Claude, off this Mac: only when the words don't say enough,
     /// for pictures and videos too. A screenshot whose text was read goes as text only, where long
-    /// numbers are hidden; a picture would carry them.
+    /// numbers are hidden; a picture would carry them. A video's words are what's said in it.
     public static func wantedOffDevice(_ facts: FileFacts) -> Bool {
         switch facts.kind {
-        case .image, .video: return letters(in: facts.text) < enoughLetters
+        case .image: return letters(in: facts.text) < enoughLetters
+        case .video: return letters(in: facts.text + " " + facts.speech) < enoughLetters
         default: return wanted(facts)
         }
     }
@@ -339,7 +340,7 @@ public enum FolderProfile {
     /// The question for a folder's note: what the sampled files are.
     public static func notePrompt(folderName: String, descriptions: [String]) -> String {
         let lines = descriptions.prefix(sampleSize).map { "- " + TextTools.redactLongNumbers(TextTools.promptLine($0)) }.joined(separator: "\n")
-        return "These files are in the folder \"\(TextTools.redactLongNumbers(folderName))\":\n\(lines)\n"
+        return "These files are in the folder \"\(TextTools.redactLongNumbers(TextTools.promptLine(folderName)))\":\n\(lines)\n"
             + "Write one short sentence saying what kind of files belong in this folder, using the specific names, "
             + "apps, companies or subjects they share. No more than 20 words. Answer with the sentence only."
     }
@@ -557,10 +558,16 @@ public enum FolderCheckVerdict: Equatable, Sendable {
 }
 
 public enum FolderCheck {
-    public static func verdict(currentFolderID: String, decision: ModelDecision) -> FolderCheckVerdict {
+    /// `nos`: moves made by themselves that you undid. A file like one of them (`fileName`, `host`)
+    /// isn't moved there by itself again; it waits for you.
+    public static func verdict(currentFolderID: String, decision: ModelDecision, fileName: String = "", host: String? = nil,
+                               nos: [LearningNo] = []) -> FolderCheckVerdict {
         guard let named = decision.namedFolderID else { return .fitsNothing }
         if named == currentFolderID { return .belongs }
-        if decision.decision.isConfident, decision.decision.destinationID == named { return .move(to: named) }
+        if decision.decision.isConfident, decision.decision.destinationID == named {
+            if !nos.isEmpty, LearningNo.holdsBack(fileName: fileName, host: host, destinationID: named, nos: nos) { return .maybe(to: named) }
+            return .move(to: named)
+        }
         return .maybe(to: named)
     }
 }

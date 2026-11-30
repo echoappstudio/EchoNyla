@@ -116,8 +116,12 @@ public struct NeverTouchSettings: Codable, Equatable, Sendable {
     /// Forgets found folders that are gone from disk.
     public mutating func forgetMissing(fileManager: FileManager = .default) {
         found.removeAll { !fileManager.fileExists(atPath: $0.path) }
-        // A folder that's no longer a project (its .git or CLAUDE.md was removed) isn't shown as one.
-        found.removeAll { NeverTouch.markerName(inFolder: $0.path, fileManager: fileManager) == nil }
+        // A folder that's no longer a project (its .git or CLAUDE.md was removed) isn't shown as one,
+        // and one whose marker changed (.git gone, CLAUDE.md added) shows the one it has now.
+        found = found.compactMap { item in
+            guard let marker = NeverTouch.markerName(inFolder: item.path, fileManager: fileManager) else { return nil }
+            return marker == item.marker ? item : NeverTouchFound(path: item.path, marker: marker)
+        }
     }
 
     // MARK: Saving, and the old Deep Reorganize list

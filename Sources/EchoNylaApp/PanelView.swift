@@ -107,6 +107,7 @@ struct PanelView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .accessibilityLabel("More")
             Button {
                 StatusItemController.shared.hidePanel()
             } label: {
@@ -115,6 +116,7 @@ struct PanelView: View {
             }
             .buttonStyle(.borderless)
             .help("Close (Esc). The panel stays open until you close it.")
+            .accessibilityLabel("Close")
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
@@ -167,6 +169,7 @@ struct PanelView: View {
             }
             .buttonStyle(.plain)
             .help("Hide for a week")
+            .accessibilityLabel("Hide for a week")
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)

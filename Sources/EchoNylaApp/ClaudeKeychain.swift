@@ -19,13 +19,19 @@ enum ClaudeKeychain {
          kSecAttrSynchronizable as String: kCFBooleanFalse as Any]
     }
 
-    /// The saved key, or nil when there is none (or it can't be read).
-    static func read() -> ClaudeAPIKey? {
+    /// The saved key, or nil when there is none. Throws when one is saved but macOS wouldn't hand it
+    /// over (access denied, the keychain locked), so that isn't taken for "no key".
+    static func read() throws -> ClaudeAPIKey? {
         var search = query
         search[kSecReturnData as String] = true
         search[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(search as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        let status = SecItemCopyMatching(search as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            throw Failure(message: "Couldn't read the saved key from the Keychain. \(reason(status)) Click Refresh Models to try again.")
+        }
+        guard let data = result as? Data else { return nil }
         return ClaudeAPIKey(String(decoding: data, as: UTF8.self))
     }
 

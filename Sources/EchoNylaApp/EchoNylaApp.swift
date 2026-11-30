@@ -44,6 +44,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Quitting: Activity and the Deep Reorganize run are written now, so Undo All after the next
+    /// launch puts back every change. What was learned about files, their history and Claude's use too.
+    func applicationWillTerminate(_ notification: Notification) {
+        AppModel.shared.writeActivityNow()
+        AppModel.shared.saveReorganizeRun()
+        AppModel.shared.saveReviewedFiles()
+        AppModel.shared.writeFilesStateNow()
+        AppModel.finishClaudeWrites()
+    }
 }
 
 /// The tabs of the main window.
@@ -102,7 +112,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSDraggingDestinat
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.image = MenuBarGlyph.image()
-            button.toolTip = "EchoNyla — click to open, or drop files here"
+            button.toolTip = "EchoNyla: click to open, or drop files here"
             button.target = self
             button.action = #selector(togglePanel)
             // Files can be dropped straight onto the menu-bar icon.

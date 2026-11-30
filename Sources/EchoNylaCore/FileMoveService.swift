@@ -21,6 +21,30 @@ public struct MoveBatchReceipt: Codable, Equatable, Sendable {
     }
 }
 
+extension MoveBatchReceipt {
+    /// The batch after a file it moved was renamed where it is now (`old` to `new`), so Undo finds
+    /// the file under its new name. `except` (the rename itself, when its name is being put back)
+    /// is left as it is. Nil when nothing in the batch is about that file.
+    public func followingName(from old: URL, to new: URL, except: FileMoveReceipt? = nil) -> MoveBatchReceipt? {
+        let oldPath = old.standardizedFileURL.path
+        var changed = false
+        let updated = moves.map { move -> FileMoveReceipt in
+            guard move != except, move.movedURL.standardizedFileURL.path == oldPath else { return move }
+            changed = true
+            return FileMoveReceipt(originalURL: move.originalURL, movedURL: new)
+        }
+        return changed ? MoveBatchReceipt(moves: updated, createdFolders: createdFolders) : nil
+    }
+
+    /// The batch without the moves in `gone` (undone on their own, or no longer pointing at their
+    /// file), so Undo Last Move can't take another file that has its old place since. Nil when
+    /// nothing is left to undo.
+    public func removing(_ gone: [FileMoveReceipt]) -> MoveBatchReceipt? {
+        let rest = moves.filter { !gone.contains($0) }
+        return rest.isEmpty ? nil : MoveBatchReceipt(moves: rest, createdFolders: createdFolders)
+    }
+}
+
 public enum FileMoveError: Error, Equatable {
     case sourceDoesNotExist
     case sourceIsDirectory
@@ -125,15 +149,102 @@ public struct FileMoveService {
         try fileManager.moveItem(at: receipt.movedURL, to: receipt.originalURL)
     }
 
+    /// True when the change already looks put back by hand: nothing is left where it put the file,
+    /// and something is at the old place again (moved back in Finder, or Put Back from the Trash).
+    /// With `changedAt` (when the change was made), a file at the old place that was made after it
+    /// is a new one (this month's invoice.pdf after last month's was deleted), not the file put back:
+    /// moving and Put Back keep a file's creation date.
+    public func looksPutBack(_ receipt: FileMoveReceipt, changedAt: Date? = nil) -> Bool {
+        guard receipt.movedURL.standardizedFileURL != receipt.originalURL.standardizedFileURL,
+              !fileManager.fileExists(atPath: receipt.movedURL.path),
+              fileManager.fileExists(atPath: receipt.originalURL.path) else { return false }
+        if let changedAt, let made = (try? fileManager.attributesOfItem(atPath: receipt.originalURL.path))?[.creationDate] as? Date,
+           made > changedAt.addingTimeInterval(2) {
+            return false
+        }
+        return true
+    }
+
+    /// Puts back a run's changes (`changes` in the order they happened), newest first, for Deep
+    /// Reorganize's Undo All. A change already put back by hand counts as undone, and so does a
+    /// change made after it to the same file (a later name or place it no longer has). A change
+    /// that can't be put back yet (moved or replaced since) is `left`, to try again, and so is
+    /// every older change that would take whatever now sits where that one has to put its file
+    /// back: that may be another file. `undone` holds the changes moved back now, `putBack` the
+    /// ones that were back already. `startedAt` (when the run began): a file made after it at the
+    /// old place is a new one, not the run's file put back by hand.
+    public func undoRun(_ changes: [FileMoveReceipt], startedAt: Date? = nil) -> (undone: [FileMoveReceipt], putBack: [FileMoveReceipt], left: [FileMoveReceipt]) {
+        enum Outcome { case undone, putBack, left }
+        var outcomes = [Outcome](repeating: .left, count: changes.count)
+        // Places a newer change that is left still has to put its file back into.
+        var needed: Set<String> = []
+        for index in changes.indices.reversed() {
+            let change = changes[index]
+            let place = change.movedURL.standardizedFileURL.path
+            if looksPutBack(change, changedAt: startedAt) {
+                outcomes[index] = .putBack
+            } else if needed.contains(place) && fileManager.fileExists(atPath: change.movedURL.path) {
+                needed.insert(change.originalURL.standardizedFileURL.path)
+            } else if (try? undo(change)) != nil {
+                outcomes[index] = .undone
+            } else {
+                needed.insert(change.originalURL.standardizedFileURL.path)
+            }
+        }
+        // A change left over whose file went back with the older change (moved, renamed, then moved
+        // back by hand under its first name) is done too.
+        for index in changes.indices where outcomes[index] == .left {
+            let from = changes[index].originalURL.standardizedFileURL.path
+            if let older = changes[..<index].lastIndex(where: { $0.movedURL.standardizedFileURL.path == from }),
+               outcomes[older] != .left, !fileManager.fileExists(atPath: changes[index].movedURL.path) {
+                outcomes[index] = .putBack
+            }
+        }
+        var undone: [FileMoveReceipt] = [], putBack: [FileMoveReceipt] = [], left: [FileMoveReceipt] = []
+        for (change, outcome) in zip(changes, outcomes) {
+            switch outcome {
+            case .undone: undone.append(change)
+            case .putBack: putBack.append(change)
+            case .left: left.append(change)
+            }
+        }
+        return (undone, putBack, left)
+    }
+
     public func undo(_ receipt: MoveBatchReceipt) throws {
+        let result = undoAll(receipt)
+        if let error = result.firstError { throw error }
+    }
+
+    /// Puts back every move in the batch, newest first. A file that can't be put back (moved or
+    /// replaced since) doesn't stop the rest. Folders the batch made go once they're empty.
+    public func undoAll(_ receipt: MoveBatchReceipt) -> (undone: [FileMoveReceipt], failed: [FileMoveReceipt], firstError: Error?) {
+        var undone: [FileMoveReceipt] = []
+        var failed: [FileMoveReceipt] = []
+        var firstError: Error?
         for moveReceipt in receipt.moves.reversed() {
-            try undo(moveReceipt)
+            do {
+                try undo(moveReceipt)
+                undone.append(moveReceipt)
+            } catch {
+                failed.append(moveReceipt)
+                if firstError == nil { firstError = error }
+            }
         }
-        for folderURL in receipt.createdFolders.reversed() where fileManager.fileExists(atPath: folderURL.path) {
-            let contents = try fileManager.contentsOfDirectory(atPath: folderURL.path)
-            guard contents.isEmpty else { continue }
-            try fileManager.removeItem(at: folderURL)
-        }
+        for folderURL in receipt.createdFolders.reversed() { removeFolderIfEmpty(folderURL) }
+        return (undone, failed, firstError)
+    }
+
+    /// Removes a folder with nothing in it but Finder's hidden .DS_Store (Finder adds one just by
+    /// showing the folder, and it shouldn't keep a folder EchoNyla made).
+    public func removeFolderIfEmpty(_ folderURL: URL) {
+        guard fileManager.fileExists(atPath: folderURL.path),
+              let contents = try? fileManager.contentsOfDirectory(atPath: folderURL.path),
+              contents.allSatisfy({ $0 == ".DS_Store" }) else { return }
+        // Only .DS_Store goes, then the folder only while it's still empty (rmdir refuses otherwise),
+        // so a file that arrives in between is never deleted with it.
+        if !contents.isEmpty { try? fileManager.removeItem(at: folderURL.appendingPathComponent(".DS_Store")) }
+        _ = folderURL.withUnsafeFileSystemRepresentation { path in path.map { rmdir($0) } }
     }
 
     private func uniqueDestination(for sourceURL: URL, in folderURL: URL) -> URL {
@@ -142,11 +253,26 @@ public struct FileMoveService {
         var candidate = folderURL.appendingPathComponent(sourceURL.lastPathComponent)
         var suffix = 2
 
-        while fileManager.fileExists(atPath: candidate.path) {
-            let filename = ext.isEmpty ? "\(name) \(suffix)" : "\(name) \(suffix).\(ext)"
-            candidate = folderURL.appendingPathComponent(filename)
+        while isTaken(candidate) {
+            let ending = ext.isEmpty ? " \(suffix)" : " \(suffix).\(ext)"
+            candidate = folderURL.appendingPathComponent(Self.fitting(name, before: ending) + ending)
             suffix += 1
         }
         return candidate
+    }
+
+    /// True when anything has this name, a broken symlink included (`fileExists` follows links and
+    /// misses one, and the move would then fail instead of taking the next number).
+    private func isTaken(_ url: URL) -> Bool {
+        fileManager.fileExists(atPath: url.path) || (try? fileManager.attributesOfItem(atPath: url.path)) != nil
+    }
+
+    /// `stem`, shortened when needed so `stem + ending` stays within the 255 bytes macOS allows in a
+    /// name (counted decomposed, as the disk may keep it). Otherwise "Report 2.pdf" can't be made.
+    static func fitting(_ stem: String, before ending: String, limit: Int = 255) -> String {
+        func bytes(_ text: String) -> Int { text.decomposedStringWithCanonicalMapping.utf8.count }
+        var stem = stem
+        while !stem.isEmpty, bytes(stem + ending) > limit { stem.removeLast() }
+        return stem
     }
 }

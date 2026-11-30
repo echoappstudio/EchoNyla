@@ -391,7 +391,8 @@ struct ActivityTab: View {
                     }
                 }
             }
-            let recent = model.activity.filter { $0.kind != .suggested }
+            // The newest 200 are listed; a big batch keeps the rest for its Undo All.
+            let recent = Array(model.activity.lazy.filter { $0.kind != .suggested }.prefix(200))
             if recent.isEmpty {
                 Card {
                     VStack(alignment: .leading, spacing: 6) {
@@ -414,7 +415,9 @@ struct ActivityTab: View {
             if model.lastMove != nil {
                 Button("Undo Last Move", systemImage: "arrow.uturn.backward") { model.undoLastMove() }
             }
+            // Waiting files stay, so with only those (or nothing) listed there's nothing to clear.
             Button("Clear List") { model.clearActivity() }
+                .disabled(!model.activity.contains { $0.kind != .suggested })
         }
         .buttonStyle(.pill)
     }
@@ -504,7 +507,9 @@ struct CleanUpTab: View {
                     .buttonStyle(.brass)
                 CleanupFolderMenu()
                 Spacer()
-                if model.cleanupFolder != nil, model.aiReady, model.cleanupProgress == nil, model.cleanupProtection == nil {
+                // Only the loose files are asked about: with none, the button would do nothing.
+                if model.cleanupFolder != nil, model.aiReady, model.cleanupProgress == nil, model.cleanupProtection == nil,
+                   !model.cleanupRows.isEmpty {
                     Button("Ask \(model.modelName) Again", systemImage: "sparkles") { model.askAIAboutCleanup(fresh: true) }
                         .buttonStyle(.pill)
                 }
@@ -555,7 +560,7 @@ struct CleanUpTab: View {
                 SummaryTile(count: model.cleanupRows(in: bucket).count, label: bucket.title.lowercased())
             }
             if !model.trashRows.isEmpty {
-                SummaryTile(count: model.trashRows.count, label: "installers")
+                SummaryTile(count: model.trashRows.count, label: "clutter")
             }
             Spacer(minLength: 0)
         }
@@ -1007,6 +1012,11 @@ struct NeverTouchCard: View {
                     HStack(spacing: 8) {
                         folderIcon
                         Text(URL(fileURLWithPath: path).lastPathComponent)
+                        // Renamed, moved or on a disk that isn't connected: this entry protects nothing now.
+                        if !FileManager.default.fileExists(atPath: path) {
+                            Caption("Not found")
+                                .help("This folder was moved or renamed, or its disk isn't connected, so nothing is protected by it now. Remove it and add the folder again.")
+                        }
                         Caption(shortPath(path))
                             .lineLimit(1)
                             .truncationMode(.head)

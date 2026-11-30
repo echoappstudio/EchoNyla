@@ -66,7 +66,8 @@ public enum ClaudeFailureKind: Equatable, Sendable {
     case cutOff
     /// The answer wasn't the JSON asked for.
     case badAnswer
-    /// The request was sent but no reply came in time (a long think at high effort, or a stall).
+    /// The request was sent but no reply came in time (a long think at high effort, or a stall), or
+    /// the connection dropped mid-call.
     /// Only this item goes to Apple: a connection that's down shows as `unreachable` instead.
     case timedOut
 }
@@ -185,7 +186,11 @@ public enum ClaudeErrorClassifier {
         if error is CancellationError { return error }
         if let urlError = error as? URLError {
             if urlError.code == .cancelled { return CancellationError() }
-            if urlError.code == .timedOut { return ClaudeFailure(kind: .timedOut, message: "URLError \(urlError.code.rawValue)") }
+            // No reply in time, or a connection that dropped mid-call (a stale Wi-Fi connection): this
+            // item goes to Apple. A Mac that's really offline says so first (notConnectedToInternet).
+            if urlError.code == .timedOut || urlError.code == .networkConnectionLost {
+                return ClaudeFailure(kind: .timedOut, message: "URLError \(urlError.code.rawValue)")
+            }
             return ClaudeFailure(kind: .unreachable, message: "URLError \(urlError.code.rawValue)")
         }
         if let failure = error as? ClaudeFailure { return failure }

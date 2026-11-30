@@ -53,13 +53,23 @@ public enum AIFolders {
 public enum DecisionCheck {
     /// The folder the model named, if it's exactly one of the folders it may choose.
     public static func destination(for answer: String, destinations: [Destination], locked: Set<String>) -> Destination? {
-        let clean = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”‘’."))
+        let raw = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”‘’."))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.lowercased() != "none", clean.lowercased() != "unknown" else { return nil }
-        let matches = AIFolders.choosable(destinations, locked: locked)
-            .filter { $0.name.compare(clean, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
-        guard matches.count == 1, let match = matches.first else { return nil }
+        let choosable = AIFolders.choosable(destinations, locked: locked)
+        func matches(_ name: String) -> [Destination] {
+            choosable.filter { $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+        }
+        // The answer as given first: a folder whose name ends in a full stop ("Acme Inc.") is one
+        // of the choices exactly like that, and would never match once the stop is trimmed.
+        let exact = matches(raw)
+        if exact.count == 1 { return exact[0] }
+        // In quotes ("\"Acme Inc.\""): the quotes go, the full stop stays.
+        let unquoted = matches(raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”‘’")).trimmingCharacters(in: .whitespacesAndNewlines))
+        if unquoted.count == 1 { return unquoted[0] }
+        let loose = matches(clean)
+        guard loose.count == 1, let match = loose.first else { return nil }
         return match
     }
 
@@ -85,7 +95,7 @@ public enum RenameCheck {
             stem = String(stem.dropLast(originalExtension.count + 1))
         }
         var kept = String.UnicodeScalarView()
-        for scalar in stem.unicodeScalars where !CharacterSet.controlCharacters.contains(scalar) && !forbidden.contains(scalar) {
+        for scalar in TextTools.removingInvisibles(stem).unicodeScalars where !CharacterSet.controlCharacters.contains(scalar) && !forbidden.contains(scalar) {
             kept.append(scalar)
         }
         stem = String(kept)
@@ -149,7 +159,9 @@ public enum GroupCheck {
     }
 
     public static func validFolderName(_ value: String) -> String? {
-        let name = TextTools.collapseWhitespace(TextTools.removingInvisibles(value)).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        // The model sees long numbers as "#####" and sometimes copies them into a name.
+        let name = TextTools.collapseWhitespace(TextTools.removeNumberMasks(TextTools.removingInvisibles(value)))
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
         guard (2...40).contains(name.count), name != ".", name != "..", name.filter(\.isLetter).count >= 2,
               !name.contains("/"), !name.contains("\\"), !name.contains(":"), !TextTools.looksLikeBundle(name) else { return nil }
         return name

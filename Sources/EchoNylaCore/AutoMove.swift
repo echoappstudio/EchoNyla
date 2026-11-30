@@ -8,6 +8,21 @@ public enum AutoMoveDecision: Equatable, Sendable {
     case suggest(destinationID: String?, reason: String)
     /// Leave it alone (still downloading, hidden, an installer…).
     case skip(reason: String)
+
+    /// The decision for a file that already sits in the favorite folder `currentFolderID`: a move
+    /// or suggestion to that same folder becomes a suggestion without a folder, so nothing is moved
+    /// (or offered) into the place it's already in. The reason stays, and a sure name can still be applied.
+    public func keepingInPlace(currentFolderID: String?) -> AutoMoveDecision {
+        guard let currentFolderID else { return self }
+        switch self {
+        case .move(let destinationID, let reason) where destinationID == currentFolderID:
+            return .suggest(destinationID: nil, reason: reason)
+        case .suggest(let destinationID?, let reason) where destinationID == currentFolderID:
+            return .suggest(destinationID: nil, reason: reason)
+        default:
+            return self
+        }
+    }
 }
 
 /// Decides when EchoNyla may move a file by itself.
@@ -23,6 +38,21 @@ public enum AutoMovePolicy {
     public static let ignoredExtensions: Set<String> = [
         "download", "crdownload", "part", "partial", "opdownload", "tmp", "icloud", "dmg", "pkg", "mpkg", "app"
     ]
+
+    /// Downloads still being written by a browser. Clean Up leaves them out: moving or renaming one
+    /// breaks the download.
+    public static let partialDownloadExtensions: Set<String> = ["download", "crdownload", "part", "partial", "opdownload"]
+
+    public static func isPartialDownload(fileName: String) -> Bool {
+        partialDownloadExtensions.contains(URL(fileURLWithPath: fileName).pathExtension.lowercased())
+    }
+
+    /// True for the empty stand-in a browser makes under the final name while the real download is
+    /// still written beside it (Firefox's "Report.pdf" next to "Report.pdf.part"). The finished file
+    /// replaces it, so moving it early would sort an empty file and leave the real one behind.
+    public static func isWaitingForDownload(fileName: String, siblingNames: Set<String>) -> Bool {
+        partialDownloadExtensions.contains { siblingNames.contains(fileName + "." + $0) }
+    }
 
     public static func isIgnored(fileName: String) -> Bool {
         fileName.hasPrefix(".") || ignoredExtensions.contains(URL(fileURLWithPath: fileName).pathExtension.lowercased())
@@ -111,10 +141,12 @@ public struct FolderWatchState: Sendable {
         }
         var present: Set<String> = []
         var ready: [String] = []
+        let names = Set(files.map { ($0.path as NSString).lastPathComponent })
         for file in files {
             present.insert(file.path)
             if var entry = tracked[file.path] {
-                if entry.size != file.size || entry.modified != file.modified {
+                let downloading = AutoMovePolicy.isWaitingForDownload(fileName: (file.path as NSString).lastPathComponent, siblingNames: names)
+                if entry.size != file.size || entry.modified != file.modified || downloading {
                     entry.size = file.size
                     entry.modified = file.modified
                     entry.stableSince = now
@@ -172,11 +204,14 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
     /// Which model gave the answer behind this change, and what left the Mac. Nil for your own
     /// changes and for everything saved before Claude could answer.
     public var provenance: AnswerProvenance?
+    /// A folder this change made (Clean Up's new folder for a group). Undoing the change removes it
+    /// once nothing is left in it. Nil for most changes and for everything saved before 3.7.1.
+    public var createdFolder: URL?
 
     public init(id: UUID = UUID(), date: Date = Date(), kind: Kind, fileName: String, detail: String, destinationID: String? = nil,
                 destinationName: String? = nil, receipt: FileMoveReceipt? = nil, filePath: String, proposedName: String? = nil,
                 summary: String? = nil, isUndone: Bool = false, runID: UUID? = nil, runTitle: String? = nil,
-                provenance: AnswerProvenance? = nil) {
+                provenance: AnswerProvenance? = nil, createdFolder: URL? = nil) {
         self.id = id
         self.date = date
         self.kind = kind
@@ -192,13 +227,128 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         self.runID = runID
         self.runTitle = runTitle
         self.provenance = provenance
+        self.createdFolder = createdFolder
     }
 
-    /// Newest first, at most `limit` entries; a new suggestion replaces an older one for the same file.
+    /// The list after a file that was moved (and not put back) got another name where it is now
+    /// (`old` to `new`): each such move's Undo then brings the file back from its new name, and
+    /// can't take a different file that gets the old name later. Renames are left as they are.
+    /// Nil when no entry is about that file.
+    public static func followingName(_ list: [ActivityEntry], from old: URL, to new: URL) -> [ActivityEntry]? {
+        let oldPath = old.standardizedFileURL.path
+        var result = list
+        var changed = false
+        for index in result.indices where result[index].kind != .renamed && !result[index].isUndone {
+            guard let move = result[index].receipt, move.movedURL.standardizedFileURL.path == oldPath else { continue }
+            result[index].receipt = FileMoveReceipt(originalURL: move.originalURL, movedURL: new)
+            result[index].filePath = new.path
+            changed = true
+        }
+        return changed ? result : nil
+    }
+
+    /// The list once a change put a file at `path`, which was free just before: an older change
+    /// that left its file there (since moved on, renamed or put in the Trash elsewhere) can no
+    /// longer be undone, and its Undo would take this other file. Those changes lose their Undo.
+    /// An entry keeps its Undo when a newer change in the list (not undone) moved its file on from
+    /// there: undoing newest first brings the file back to that place before this one goes.
+    /// Nil when no entry points there.
+    public static func forgettingUndo(_ list: [ActivityEntry], at path: URL) -> [ActivityEntry]? {
+        let target = path.standardizedFileURL.path
+        var result = list
+        var changed = false
+        for index in result.indices where !result[index].isUndone {
+            guard let receipt = result[index].receipt, receipt.movedURL.standardizedFileURL.path == target else { continue }
+            let movedOn = list[..<index].contains {
+                !$0.isUndone && $0.receipt?.originalURL.standardizedFileURL.path == target
+            }
+            if movedOn { continue }
+            result[index].receipt = nil
+            changed = true
+        }
+        return changed ? result : nil
+    }
+
+    /// A newer change (not undone) that must be undone before `entryID` can be: one that moved the
+    /// file on from where this change left it, or one that put another file there. The rename that
+    /// followed a move (the move's Undo already takes the file from its new name) doesn't count.
+    /// Nil when nothing stands in the way.
+    public static func undoBlocker(_ list: [ActivityEntry], for entryID: UUID) -> ActivityEntry? {
+        guard let index = list.firstIndex(where: { $0.id == entryID }), let receipt = list[index].receipt else { return nil }
+        let entry = list[index]
+        let place = receipt.movedURL.standardizedFileURL.path
+        for newerIndex in list[..<index].indices.reversed() {
+            let newer = list[newerIndex]
+            guard !newer.isUndone, newer.kind != .suggested, let other = newer.receipt else { continue }
+            if other.originalURL.standardizedFileURL.path == place { return newer }
+            guard other.movedURL.standardizedFileURL.path == place else { continue }
+            // The rename that followed this move: no change in between moved a file away from here.
+            let followed = entry.kind != .renamed && newer.kind == .renamed
+                && !list[(newerIndex + 1)..<index].contains { $0.receipt?.originalURL.standardizedFileURL.path == place }
+            if !followed { return newer }
+        }
+        return nil
+    }
+
+    /// The renames that go back with these undone moves: renames made after a move, where the move
+    /// left the file (the move followed them, so its Undo already took the file from the newest
+    /// name). Only renames newer than their move count: an older rename that once left another
+    /// file at the same place (and still waits for its own Undo) is not one of them.
+    public static func renamesFollowing(_ list: [ActivityEntry], undone receipts: [FileMoveReceipt]) -> Set<UUID> {
+        var ids = Set<UUID>()
+        for (moveIndex, move) in list.enumerated() {
+            guard move.kind != .renamed, move.kind != .suggested, let receipt = move.receipt, receipts.contains(receipt) else { continue }
+            var place = receipt.movedURL.standardizedFileURL.path
+            var lower = 0
+            // Moved, renamed, renamed again: each rename leads to the one before it.
+            while let found = list[lower..<moveIndex].firstIndex(where: {
+                $0.kind == .renamed && !$0.isUndone && $0.receipt?.movedURL.standardizedFileURL.path == place
+            }) {
+                // A change in between that took a file away from there: that rename is of another file.
+                guard !list[(found + 1)..<moveIndex].contains(where: { $0.receipt?.originalURL.standardizedFileURL.path == place }),
+                      let rename = list[found].receipt else { break }
+                ids.insert(list[found].id)
+                place = rename.originalURL.standardizedFileURL.path
+                lower = found + 1
+            }
+        }
+        return ids
+    }
+
+    /// True when an Undo still to come (a change not undone) puts a file back inside `folder`: a
+    /// folder EchoNyla made stays, even empty, until then (a watched folder moved a file on from it).
+    public static func undoNeeds(_ list: [ActivityEntry], folder: URL) -> Bool {
+        let path = folder.standardizedFileURL.path
+        return list.contains { entry in
+            guard !entry.isUndone, entry.kind != .suggested, let receipt = entry.receipt else { return false }
+            let parent = receipt.originalURL.deletingLastPathComponent().standardizedFileURL.path
+            return parent == path || parent.hasPrefix(path + "/")
+        }
+    }
+
+    /// The saved Activity list, read entry by entry: one entry this version can't read (saved by a
+    /// newer version, or damaged) doesn't lose the rest. `complete` is false when one was left out.
+    /// Nil when the data isn't a list at all.
+    public static func decodeList(from data: Data) -> (entries: [ActivityEntry], complete: Bool)? {
+        struct Lenient: Decodable {
+            let entry: ActivityEntry?
+            init(from decoder: Decoder) throws { entry = try? ActivityEntry(from: decoder) }
+        }
+        guard let list = try? JSONDecoder().decode([Lenient].self, from: data) else { return nil }
+        let entries = list.compactMap(\.entry)
+        return (entries, entries.count == list.count)
+    }
+
+    /// Newest first, about `limit` entries; a new suggestion replaces an older one for the same file.
+    /// A batch is never cut in two: while any of its changes is among the newest `limit`, all of them
+    /// stay, however many, so Undo All puts back the whole batch. A batch goes only once all of it is older.
     public static func adding(_ entry: ActivityEntry, to list: [ActivityEntry], limit: Int = 200) -> [ActivityEntry] {
         var result = list.filter { !(entry.kind == .suggested && $0.kind == .suggested && $0.filePath == entry.filePath) }
         result.insert(entry, at: 0)
-        return Array(result.prefix(limit))
+        guard result.count > limit else { return result }
+        let newest = result.prefix(limit)
+        let keptRuns = Set(newest.compactMap(\.runID))
+        return Array(newest) + result.dropFirst(limit).filter { $0.runID.map(keptRuns.contains) ?? false }
     }
 }
 

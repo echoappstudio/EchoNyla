@@ -198,7 +198,9 @@ public actor ClaudeRouter: ModelAnswering {
     /// The last failure, for diagnostics (never holds the key).
     public private(set) var lastFailure: ClaudeFailure?
     public private(set) var ledger: ClaudeUsageLedger
-    private var testInFlight = false
+    /// The epoch of the one test call that is out, if any. A test started before the person acted
+    /// can't end or keep the pause (its answer is about the old setup), so it doesn't hold the slot.
+    private var testEpoch: Int?
     /// Bad requests in a row. One file the API won't take goes to Apple by itself; several in a
     /// row mean something is wrong with every request, so Claude pauses until the person acts.
     private var badRequestsInRow = 0
@@ -227,14 +229,27 @@ public actor ClaudeRouter: ModelAnswering {
         // A new model list (a background refresh) isn't the person acting.
         let changed = settings != self.settings || key != self.key
         let keyChanged = key != self.key
+        // ...but it can change which model the choice comes to ("Latest Haiku" after a release, or
+        // after Refresh Models once a model was retired). Calls to the old model then say nothing
+        // about the new one, and a "model is gone" pause is over.
+        let modelChanged = settings.choice.resolve(in: models).model?.id != self.settings.choice.resolve(in: self.models).model?.id
         self.settings = settings
         self.key = key
         self.models = models
+        if !changed, modelChanged {
+            epoch += 1
+            badRequestsInRow = 0
+            timeoutsInRow = 0
+            if pause?.reason == .modelMissing { pause = nil }
+        }
         if changed {
             epoch += 1
             badRequestsInRow = 0
+            timeoutsInRow = 0
             // A new key is a fresh start (it may be another account, or one just topped up).
             if keyChanged || pause?.until == nil { pause = nil }
+            // What went wrong with the old key (refused, not allowed) says nothing about the new one.
+            if keyChanged { lastFailure = nil }
         }
     }
 
@@ -246,9 +261,21 @@ public actor ClaudeRouter: ModelAnswering {
         pause = ClaudePause(reason: ClaudeSkipReason(failure.kind), since: clock(), until: nil)
     }
 
+    /// The model list came back for this key, so Anthropic takes it: a "refused the key" pause and
+    /// failure from before (the same key pasted again after fixing it at Anthropic) are over.
+    public func noteKeyAccepted() {
+        if lastFailure?.kind == .badKey { lastFailure = nil }
+        if pause?.reason == .badKey {
+            pause = nil
+            epoch += 1
+        }
+    }
+
     /// The Mac is back online: a pause for "couldn't reach Anthropic" ends, and the next item tests Claude.
+    /// So does a pause for slow replies: connections lost when Wi-Fi drops count as slow replies.
     public func networkCameBack() {
-        guard let current = pause, current.reason == .unreachable, let until = current.until, until > clock() else { return }
+        guard let current = pause, current.reason == .unreachable || current.reason == .timedOut,
+              let until = current.until, until > clock() else { return }
         pause = ClaudePause(reason: current.reason, since: current.since, until: clock())
     }
 
@@ -256,6 +283,7 @@ public actor ClaudeRouter: ModelAnswering {
     public func tryAgainNow() {
         pause = nil
         badRequestsInRow = 0
+        timeoutsInRow = 0
         epoch += 1
     }
 
@@ -263,8 +291,9 @@ public actor ClaudeRouter: ModelAnswering {
     public func resetOnLaunch() {
         pause = nil
         lastFailure = nil
-        testInFlight = false
+        testEpoch = nil
         badRequestsInRow = 0
+        timeoutsInRow = 0
         epoch += 1
     }
 
@@ -349,16 +378,18 @@ public actor ClaudeRouter: ModelAnswering {
         let now = clock()
         var isTest = false
         if let pause {
-            guard let until = pause.until, until <= now, !testInFlight else { return try await fallback(apple, reason: pause.reason) }
+            guard let until = pause.until, until <= now, testEpoch != epoch else { return try await fallback(apple, reason: pause.reason) }
             isTest = true
-            testInFlight = true
+            testEpoch = epoch
         }
-        defer { if isTest { testInFlight = false } }
+        let startEpoch = epoch
+        // Frees the slot only if a newer test hasn't taken it since.
+        defer { if isTest, testEpoch == startEpoch { testEpoch = nil } }
 
         let (call, sentText, sentPicture) = makeCall(ready.model)
         let provenance = AnswerProvenance(provider: .claude, modelID: ready.model.id, modelDisplayName: ready.model.name,
                                           effort: ready.effort?.rawValue, sentText: sentText, sentPicture: sentPicture, date: now)
-        let started = CallStart(isTest: isTest, epoch: epoch, at: now)
+        let started = CallStart(isTest: isTest, epoch: startEpoch, at: now)
         // Work out what happened first, and only then fall back to Apple, outside the `do`: an
         // error from Apple must never be taken for Claude failing.
         let failure: ClaudeFailure
@@ -402,6 +433,8 @@ public actor ClaudeRouter: ModelAnswering {
         guard call.epoch == epoch else { return }
         badRequestsInRow = 0
         timeoutsInRow = 0
+        // The key works: an old "refused" or "not allowed" no longer describes it.
+        if lastFailure?.kind == .badKey || lastFailure?.kind == .forbidden { lastFailure = nil }
         endPause(testedBy: call)
     }
 
@@ -421,12 +454,14 @@ public actor ClaudeRouter: ModelAnswering {
         let now = clock()
         if case .timedOut = failure.kind {
             timeoutsInRow += 1
-            guard timeoutsInRow >= Self.timeoutsBeforePause else {
-                endPause(testedBy: call)
-                return reason
-            }
+            // No reply says nothing about whether Claude works now: a pause being tested stays
+            // (the next item is the test again), rather than letting every file through at once.
+            guard timeoutsInRow >= Self.timeoutsBeforePause else { return reason }
             timeoutsInRow = 0
-            pause = ClaudePause(reason: reason, since: now, until: now.addingTimeInterval(Self.timeoutPause))
+            let newPause = ClaudePause(reason: reason, since: now, until: now.addingTimeInterval(Self.timeoutPause))
+            // A longer pause set while this call was out (a refused key, no credits) stays.
+            if let current = pause, current.since >= call.at, Self.lasts(current, longerThan: newPause) { return reason }
+            pause = newPause
             return reason
         }
         timeoutsInRow = 0

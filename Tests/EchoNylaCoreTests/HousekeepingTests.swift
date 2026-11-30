@@ -72,6 +72,17 @@ final class HousekeepingTests: XCTestCase {
         XCTAssertNil(FinderMoveMatcher.destination(for: gone, among: []))
     }
 
+    func testAnOlderCopyAlreadyInAFolderIsNotAMove() {
+        // The same statement downloaded again and trashed: last month's copy in Bank has the same
+        // name and size but its own date, so nothing was moved there.
+        let gone = FileSnapshot(path: "/Users/sam/Downloads/statement.pdf", size: 48_000, modified: now)
+        let older = FileSnapshot(path: "/Users/sam/Bank/statement.pdf", size: 48_000, modified: now - 30 * day)
+        XCTAssertNil(FinderMoveMatcher.destination(for: gone, among: [.init(destinationID: "bank", file: older)]))
+        // A real move keeps the date (a second off is still the same file).
+        let moved = FileSnapshot(path: "/Users/sam/Bank/statement.pdf", size: 48_000, modified: now + 1)
+        XCTAssertEqual(FinderMoveMatcher.destination(for: gone, among: [.init(destinationID: "bank", file: moved)]), "bank")
+    }
+
     func testTheWatcherReportsNewFilesThatLeaveButNotOldOnes() {
         var state = FolderWatchState()
         let start = now

@@ -305,6 +305,8 @@ public enum SuggestionEngine {
         let activeRules = rules.filter { $0.isEnabled && availableIDs.contains($0.destinationID) }
 
         let matchingRule = activeRules.first { rule in
+            // A rule with no file type and no word (saved from "," or ".") would match every file.
+            guard !rule.extensions.isEmpty || !rule.keywords.isEmpty else { return false }
             let extensionMatches = rule.extensions.isEmpty || rule.extensions.contains(extensionName)
             let keywordMatches = rule.keywords.isEmpty || rule.keywords.contains { keyword in
                 let keywordTokens = words(in: keyword)
@@ -545,5 +547,16 @@ public enum FolderGrouping {
             groups.append(FolderGroup(id: candidate.subject, name: displayName, reason: reason, files: sortedFiles))
         }
         return groups
+    }
+}
+
+extension LearningRecord {
+    /// The learning without the examples left by moves that were undone since (Deep Reorganize's
+    /// Undo All): each pair is the folder a file went to and the name it had there.
+    public static func forgetting(_ learning: [LearningRecord], undone: [(destinationID: String, fileName: String)]) -> [LearningRecord] {
+        guard !undone.isEmpty else { return learning }
+        return learning.filter { record in
+            !undone.contains { $0.destinationID == record.destinationID && $0.fileName == record.sampleName }
+        }
     }
 }

@@ -163,6 +163,10 @@ final class FileBrowsingTests: XCTestCase {
         XCTAssertEqual(PathTrail.steps(to: "/Volumes/Backup/Photos", home: "/Users/me").map(\.name), ["Computer", "Volumes", "Backup", "Photos"])
         XCTAssertTrue(PathTrail.isInside("/Users/me/Documents/Bills", "/Users/me/Documents"))
         XCTAssertFalse(PathTrail.isInside("/Users/me/Documents2", "/Users/me/Documents"))
+        XCTAssertTrue(PathTrail.isInTrash("/Users/me/.Trash/Invoices"))
+        XCTAssertTrue(PathTrail.isInTrash("/Volumes/Backup/.Trashes/501/Invoices"))
+        XCTAssertFalse(PathTrail.isInTrash("/Users/me/Documents/.Trash notes"))
+        XCTAssertFalse(PathTrail.isInTrash("/Users/me/Documents/Invoices"))
     }
 
     func testPrivacySwitchNamesTheRightSetting() {
@@ -214,5 +218,20 @@ final class FileBrowsingTests: XCTestCase {
         history.markUndone(from: "/Users/me/Downloads/Whiteboard Q4 budget.jpg", to: "/Users/me/Work/Whiteboard Q4 budget.jpg")
         XCTAssertTrue(history.trail(for: "/Users/me/Work/Whiteboard Q4 budget.jpg").isEmpty)
         XCTAssertEqual(history.trail(for: "/Users/me/Downloads/Whiteboard Q4 budget.jpg").map(\.kind), [.renamed])
+    }
+
+    /// Undo of a move that followed a later rename brings the file straight back: both steps are undone.
+    func testUndoingAMoveThatFollowedARenameUndoesBothSteps() {
+        var history = FileHistory()
+        history.record(from: "/Users/me/Downloads/scan.pdf", to: "/Users/me/Bills/scan.pdf")
+        history.record(from: "/Users/me/Bills/scan.pdf", to: "/Users/me/Bills/Electric bill.pdf")
+        history.record(from: "/Users/me/Desktop/x.pdf", to: "/Users/me/Bills/x.pdf")
+        history.markUndone(from: "/Users/me/Downloads/scan.pdf", to: "/Users/me/Bills/Electric bill.pdf")
+        XCTAssertTrue(history.trail(for: "/Users/me/Bills/Electric bill.pdf").isEmpty)
+        XCTAssertTrue(history.trail(for: "/Users/me/Bills/scan.pdf").isEmpty)
+        XCTAssertEqual(history.trail(for: "/Users/me/Bills/x.pdf").count, 1)
+        // Nothing leads back to that start: nothing is marked.
+        history.markUndone(from: "/Users/me/Elsewhere/x.pdf", to: "/Users/me/Bills/x.pdf")
+        XCTAssertEqual(history.trail(for: "/Users/me/Bills/x.pdf").count, 1)
     }
 }

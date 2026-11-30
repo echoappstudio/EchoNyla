@@ -39,6 +39,11 @@ extension AppModel {
     /// One queue, so saves land in the order they were made and an older one never wins.
     private static let writeQueue = DispatchQueue(label: "com.echoapps.echonyla.claude-files", qos: .utility)
 
+    /// Quitting: waits for the Claude files still being written (the use this month).
+    static func finishClaudeWrites() {
+        writeQueue.sync {}
+    }
+
     private static func write<T: Encodable & Sendable>(_ value: T, to url: URL) {
         writeQueue.async {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -84,8 +89,7 @@ extension AppModel {
     func startClaude() {
         // The key itself is read only when Claude is on; with it off, only whether one is saved.
         if claudeSettings.isOn {
-            claudeKey = ClaudeKeychain.read()
-            claudeHasKey = claudeKey != nil
+            loadClaudeKey()
         } else {
             claudeHasKey = ClaudeKeychain.hasKey
         }
@@ -93,11 +97,11 @@ extension AppModel {
         Task {
             await router.resetOnLaunch()
             await pushClaudeSettings()
-            if claudeSettings.isOn, claudeHasKey { refreshClaudeModels() }
+            if claudeSettings.isOn, claudeKey != nil { refreshClaudeModels() }
         }
     }
 
-    /// When the Mac is back online, a "couldn't reach Anthropic" pause ends and the next file tests Claude.
+    /// When the Mac is back online, a "couldn't reach Anthropic" (or dropped-connection) pause ends and the next file tests Claude.
     private func watchNetwork() {
         guard networkWatch == nil else { return }
         let monitor = NWPathMonitor()
@@ -159,14 +163,30 @@ extension AppModel {
     func setClaudeOn(_ isOn: Bool) {
         guard claudeSettings.isOn != isOn else { return }
         claudeSettings.isOn = isOn
-        if isOn, claudeKey == nil, claudeHasKey {
-            claudeKey = ClaudeKeychain.read()
-            claudeHasKey = claudeKey != nil
-        }
+        // Read even when no key looked saved: the check with Claude off can fail (a locked
+        // keychain) and would otherwise ask for a key that is there.
+        if isOn, claudeKey == nil { loadClaudeKey() }
+        // A failed read says to click Refresh Models, which is hidden with Claude off; turning it back
+        // on reads the key again.
+        if !isOn { claudeKeyMessage = nil }
         saveClaudeSettings()
         // A list older than a day may name models that have since gone.
-        if isOn, claudeHasKey, claudeModels.isEmpty || ClaudeModelCache(models: claudeModels, fetchedAt: claudeModelsFetchedAt).isStale(now: Date()) {
+        if isOn, claudeKey != nil, claudeModels.isEmpty || ClaudeModelCache(models: claudeModels, fetchedAt: claudeModelsFetchedAt).isStale(now: Date()) {
             refreshClaudeModels()
+        }
+    }
+
+    /// Reads the saved key. When macOS won't hand it over, the key still shows as saved (so it can be
+    /// replaced or removed) and the reason is shown, not "Claude needs a key" alone.
+    private func loadClaudeKey() {
+        do {
+            claudeKey = try ClaudeKeychain.read()
+            claudeHasKey = claudeKey != nil
+            claudeKeyMessage = nil
+        } catch {
+            claudeKey = nil
+            claudeHasKey = true
+            claudeKeyMessage = (error as? ClaudeKeychain.Failure)?.message ?? "Couldn't read the saved key from the Keychain."
         }
     }
 
@@ -189,7 +209,12 @@ extension AppModel {
             claudeHasKey = claudeKey != nil
             claudeKeyMessage = nil
             claudeModelsNote = nil
-            Task { await pushClaudeSettings() }
+            // Saving a key is the person acting on "Paste a new key": a pause for a refused key ends
+            // even when the same key is pasted again (say, after fixing it at Anthropic).
+            Task {
+                await router.tryAgainNow()
+                await pushClaudeSettings()
+            }
             refreshClaudeModels()
             return true
         } catch let failure as ClaudeKeychain.Failure {
@@ -225,6 +250,11 @@ extension AppModel {
     /// Fetches the model list. On success it's saved and used; on failure the saved list stays.
     /// A model is never swapped for another: a choice the list can't meet shows as needing setup.
     func refreshClaudeModels() {
+        // A saved key macOS wouldn't hand over before: ask for it again.
+        if claudeKey == nil, claudeHasKey, claudeSettings.isOn, !claudeRefreshingModels {
+            loadClaudeKey()
+            if claudeKey != nil { Task { await pushClaudeSettings() } }
+        }
         guard let key = claudeKey, !claudeRefreshingModels else { return }
         claudeRefreshingModels = true
         Task {
@@ -237,6 +267,8 @@ extension AppModel {
                     refreshClaudeModels()
                     return
                 }
+                // Anthropic took the key: an old "refused the key" no longer holds.
+                await router.noteKeyAccepted()
                 if models.isEmpty {
                     claudeModelsNote = refreshFailedText(nil)
                 } else {
@@ -318,11 +350,13 @@ extension AppModel {
                   examples: [String], appleOnly: Bool = false) async -> Routed<ModelAnswer>? {
         // The same file (same contents, even after a move or rename) asked the same question with the
         // same model and effort: Claude's earlier answer is used, not paid for again.
-        let memoryKey = (!appleOnly && claudeAnswers) ? url.flatMap {
-            claudeMemoryKey(for: $0, question: [instructions, folderNames.joined(separator: "\u{1}"), currentFolderName ?? "",
-                                                examples.joined(separator: "\u{1}")])
-        } : nil
+        let question = [instructions, folderNames.joined(separator: "\u{1}"), currentFolderName ?? "", examples.joined(separator: "\u{1}")]
+        let memoryKey = (!appleOnly && claudeAnswers) ? url.flatMap { claudeMemoryKey(for: $0, question: question) } : nil
         if let memoryKey, let known = claudeAnswerMemory[memoryKey] { return known }
+        // What the key was made for, to check the answer against: the setup can change while the call
+        // is out, and the router may get a change a moment after this side has it.
+        let expectedModel = claudeModel
+        let expectedEffort = expectedModel.flatMap { ClaudeEffortCheck.check(claudeSettings.effort, for: $0).effortToSend?.rawValue }
         // JPEG or PNG bytes only when Claude will answer and can see pictures, made off the main thread.
         var bytes: ClaudePicture?
         if !appleOnly, claudeAnswers, claudeModel?.supportsPictures == true, PictureNeed.wantedOffDevice(prepared.facts),
@@ -338,7 +372,11 @@ extension AppModel {
         if appleOnly { return try? await apple.answer(input) }
         let router = router
         let answer = await routed(.file) { try await router.answer(input) }
-        if let memoryKey, let answer, answer.provenance.provider == .claude, answer.provenance.fallbackReason == nil {
+        // Kept only when it was made by the model and effort the key names, and nothing in the key
+        // (the file, the setup) changed while the call was out.
+        if let memoryKey, let answer, answer.provenance.provider == .claude, answer.provenance.fallbackReason == nil,
+           let expectedModel, answer.provenance.modelID == expectedModel.id, answer.provenance.effort == expectedEffort,
+           url.flatMap({ claudeMemoryKey(for: $0, question: question) }) == memoryKey {
             rememberClaudeAnswer(answer, key: memoryKey)
         }
         return answer
@@ -508,11 +546,14 @@ extension AppModel {
         let files = "\(total.files) file\(total.files == 1 ? "" : "s")"
         guard total.calls > 0 else { return "This month: no files yet." }
         let cost = claudeLedger.estimatedCost(of: now)
+        // A few files' worth would round to "about $0.00".
+        let dollars = cost.dollars < 0.005 ? "less than $0.01"
+            : "about \(cost.dollars.formatted(.currency(code: "USD").precision(.fractionLength(2))))"
         if cost.isComplete {
-            return "This month: \(files), about \(cost.dollars.formatted(.currency(code: "USD").precision(.fractionLength(2))))."
+            return "This month: \(files), \(dollars)."
         }
         if cost.dollars > 0 {
-            return "This month: \(files), about \(cost.dollars.formatted(.currency(code: "USD").precision(.fractionLength(2)))), not counting models EchoNyla has no price for."
+            return "This month: \(files), \(dollars), not counting models EchoNyla has no price for."
         }
         return "This month: \(files) (EchoNyla has no price for this model)."
     }

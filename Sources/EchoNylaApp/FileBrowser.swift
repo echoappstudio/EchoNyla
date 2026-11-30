@@ -484,6 +484,8 @@ final class FileBrowser: Identifiable {
                 request = understood.request
                 searchedBy = understood.by
             }
+            // A newer search, a cleared one or another folder replaced this one while the model was answering.
+            guard run == searchRun, scope == folder else { return }
             guard let query = SpotlightQuery.make(request) else {
                 isSearching = false
                 searchResults = []

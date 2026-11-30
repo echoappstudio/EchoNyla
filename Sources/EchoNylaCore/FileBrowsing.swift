@@ -579,6 +579,12 @@ public enum PathTrail {
         let base = other.hasSuffix("/") ? String(other.dropLast()) : other
         return folder == base || folder.hasPrefix(base + "/")
     }
+
+    /// True when `path` is in a Trash (your own, a drive's or iCloud Drive's). A bookmark follows a
+    /// folder there, so a favorite moved to the Trash would otherwise still get files.
+    public static func isInTrash(_ path: String) -> Bool {
+        path.split(separator: "/").contains { $0 == ".Trash" || $0 == ".Trashes" }
+    }
 }
 
 /// The switch in System Settings › Privacy & Security that lets EchoNyla into a folder macOS keeps it out of.
@@ -770,8 +776,24 @@ public struct FileHistory: Codable, Equatable, Sendable {
 
     /// Marks the newest matching change as undone.
     public mutating func markUndone(from: String, to: String) {
-        guard let index = events.lastIndex(where: { $0.from == from && $0.to == to && !$0.isUndone }) else { return }
-        events[index].isUndone = true
+        if let index = events.lastIndex(where: { $0.from == from && $0.to == to && !$0.isUndone }) {
+            events[index].isUndone = true
+            return
+        }
+        // A move whose Undo followed a later rename (moved, then renamed where it landed): the file
+        // went straight back from the newest name, so every step between `from` and `to` is undone.
+        var steps: [Int] = []
+        var current = to
+        var before = events.count
+        while steps.count < 20, let index = events[..<before].lastIndex(where: { $0.to == current && !$0.isUndone }) {
+            steps.append(index)
+            if events[index].from == from {
+                for step in steps { events[step].isUndone = true }
+                return
+            }
+            current = events[index].from
+            before = index
+        }
     }
 
     /// What happened to the file now at `path`, newest first: each step leads to the one before.

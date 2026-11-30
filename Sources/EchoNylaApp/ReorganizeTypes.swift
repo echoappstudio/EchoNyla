@@ -66,8 +66,15 @@ struct ReorganizeRun: Codable, Equatable {
     var createdFolders: [URL] = []
     var addedFavoriteIDs: [String] = []
     var isUndone = false
+    /// False while it goes through files, true once it finished or was stopped (nil in runs saved
+    /// before 3.7.1). A run cut short by quitting is carried on by the next Start, so one Undo All
+    /// still puts back both.
+    var isFinished: Bool?
 
     var hasChanges: Bool { !changes.isEmpty && !isUndone }
+
+    /// Quit (or the Mac restarted) while it went through files, with changes Undo All can put back.
+    var wasCutShort: Bool { hasChanges && isFinished == false }
 
     static var fileURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

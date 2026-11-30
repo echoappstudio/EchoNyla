@@ -20,6 +20,15 @@ final class ClaudeModelTests: XCTestCase {
         XCTAssertNil(ClaudeFixtures.model("claude-lineless").line)
     }
 
+    func testADroppedConnectionIsOneFileNotAnOutage() {
+        // A connection that drops mid-call (stale Wi-Fi) sends that file to Apple, like no reply in time;
+        // being offline is still an outage.
+        XCTAssertEqual((ClaudeErrorClassifier.classify(transportError: URLError(.networkConnectionLost)) as? ClaudeFailure)?.kind, .timedOut)
+        XCTAssertEqual((ClaudeErrorClassifier.classify(transportError: URLError(.timedOut)) as? ClaudeFailure)?.kind, .timedOut)
+        XCTAssertEqual((ClaudeErrorClassifier.classify(transportError: URLError(.notConnectedToInternet)) as? ClaudeFailure)?.kind, .unreachable)
+        XCTAssertTrue(ClaudeErrorClassifier.classify(transportError: URLError(.cancelled)) is CancellationError)
+    }
+
     func testLinesInDisplayOrder() {
         XCTAssertEqual(ClaudeLines.available(in: ClaudeFixtures.models), ["haiku", "sonnet", "nova"])
         XCTAssertEqual(ClaudeLines.displayName("haiku"), "Haiku")
@@ -582,6 +591,78 @@ final class ClaudeRouterTests: XCTestCase {
         XCTAssertEqual(pause?.until, clock.now.addingTimeInterval(3600), "the out-of-credits pause stays")
     }
 
+    func testATestCallFromBeforeTryAgainDoesntBlockTheNextTest() async throws {
+        let (router, transport, _, clock) = await makeHeldRouter()
+        let input = self.input
+        async let first = router.answer(input)
+        try await transport.waitUntil(1)
+        transport.answer(0, with: .failure(.notConnectedToInternet))
+        _ = try await first
+        clock.advance(601)
+        // A slow test call goes out, then the person taps Try Again.
+        let staleTest = Task { try await router.answer(input) }
+        try await transport.waitUntil(1)
+        await router.tryAgainNow()
+        let ordinary = Task { try await router.answer(input) }
+        try await transport.waitUntil(2)
+        transport.answer(1, with: overloaded)
+        _ = try await ordinary.value
+        clock.advance(121)
+        // The overloaded pause is over: the next file is its test, even with the old test still out.
+        let newTest = Task { try await router.answer(input) }
+        try await transport.waitUntil(2)
+        transport.answer(1, with: good)
+        let tested = try await newTest.value
+        XCTAssertEqual(tested.provenance.provider, .claude)
+        var pause = await router.pause
+        XCTAssertNil(pause)
+        transport.answer(0, with: .failure(.timedOut))
+        _ = try await staleTest.value
+        pause = await router.pause
+        XCTAssertNil(pause)
+    }
+
+    func testANewModelFromARefreshEndsAModelGonePause() async throws {
+        let gone = FakeClaudeTransport.Reply.http(status: 404, body: ClaudeFixtures.error("not_found_error", "model: claude-haiku-5-5"), headers: [:])
+        let (router, transport, _, _) = await makeRouter([gone])
+        _ = try await router.answer(input)
+        var status = await router.status
+        XCTAssertEqual(status, .paused(.modelMissing, until: nil))
+        // Refresh Models: the retired model is gone from the list and Latest Haiku is another model.
+        let newer = ClaudeModelInfo(id: "claude-haiku-6", displayName: "Claude Haiku 6", createdAt: "2026-11-25T00:00:00Z", line: "haiku",
+                                    capabilities: ClaudeFixtures.model("claude-haiku-5-5").capabilities)
+        let models = [newer] + ClaudeFixtures.models.filter { $0.id != "claude-haiku-5-5" }
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: models)
+        status = await router.status
+        XCTAssertEqual(status, .on(model: newer, effort: .low))
+        transport.enqueue(good)
+        let answer = try await router.answer(input)
+        XCTAssertEqual(answer.provenance.provider, .claude)
+    }
+
+    func testARefreshWithTheSameModelKeepsTheModelGonePause() async throws {
+        let gone = FakeClaudeTransport.Reply.http(status: 404, body: ClaudeFixtures.error("not_found_error", "model: claude-haiku-5-5"), headers: [:])
+        let (router, _, _, _) = await makeRouter([gone])
+        _ = try await router.answer(input)
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: ClaudeFixtures.models)
+        let status = await router.status
+        XCTAssertEqual(status, .paused(.modelMissing, until: nil))
+    }
+
+    func testACallToTheOldModelCantPauseTheNewOne() async throws {
+        let (router, transport, _, _) = await makeHeldRouter()
+        let input = self.input
+        let call = Task { try await router.answer(input) }
+        try await transport.waitUntil(1)
+        let newer = ClaudeModelInfo(id: "claude-haiku-6", displayName: "Claude Haiku 6", createdAt: "2026-11-25T00:00:00Z", line: "haiku",
+                                    capabilities: ClaudeFixtures.model("claude-haiku-5-5").capabilities)
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: [newer] + ClaudeFixtures.models)
+        transport.answer(0, with: .http(status: 404, body: ClaudeFixtures.error("not_found_error", "model: claude-haiku-5-5"), headers: [:]))
+        _ = try await call.value
+        let pause = await router.pause
+        XCTAssertNil(pause, "the old model being gone says nothing about the new one")
+    }
+
     func testALongerPauseSetMeanwhileIsKept() async throws {
         let (router, transport, _, clock) = await makeHeldRouter()
         let input = self.input
@@ -613,6 +694,48 @@ final class ClaudeRouterTests: XCTestCase {
         XCTAssertEqual(apple.calls, 3)
     }
 
+    func testASlowTestCallDoesntEndThePause() async throws {
+        let (router, transport, _, clock) = await makeRouter([.failure(.notConnectedToInternet), .failure(.timedOut)])
+        _ = try await router.answer(input)
+        clock.advance(601)
+        _ = try await router.answer(input)
+        let status = await router.status
+        XCTAssertEqual(status, .readyToTest(after: .unreachable), "no reply proves nothing: the next file is the test again")
+        transport.enqueue(good)
+        _ = try await router.answer(input)
+        let pause = await router.pause
+        XCTAssertNil(pause)
+    }
+
+    func testSlowRepliesDontShortenAKeyPause() async throws {
+        let (router, transport, _, _) = await makeHeldRouter()
+        let input = self.input
+        for _ in 0..<2 {
+            let call = Task { try await router.answer(input) }
+            try await transport.waitUntil(1)
+            transport.answer(0, with: .failure(.timedOut))
+            _ = try await call.value
+        }
+        let third = Task { try await router.answer(input) }
+        try await transport.waitUntil(1)
+        // The model list finds the key refused while the third slow call is out.
+        await router.noteKeyProblem(ClaudeFailure(kind: .badKey, httpStatus: 401))
+        transport.answer(0, with: .failure(.timedOut))
+        _ = try await third.value
+        let status = await router.status
+        XCTAssertEqual(status, .paused(.badKey, until: nil))
+    }
+
+    func testTryAgainResetsTheSlowReplyCount() async throws {
+        let (router, _, _, _) = await makeRouter([.failure(.timedOut), .failure(.timedOut), .failure(.timedOut)])
+        _ = try await router.answer(input)
+        _ = try await router.answer(input)
+        await router.tryAgainNow()
+        _ = try await router.answer(input)
+        let pause = await router.pause
+        XCTAssertNil(pause, "one slow reply after Try Again doesn't pause")
+    }
+
     func testBackOnlineEndsAnUnreachablePause() async throws {
         let (router, transport, _, _) = await makeRouter([.failure(.notConnectedToInternet)])
         _ = try await router.answer(input)
@@ -633,6 +756,44 @@ final class ClaudeRouterTests: XCTestCase {
         await router.noteKeyProblem(ClaudeFailure(kind: .overloaded))
         let still = await router.status
         XCTAssertEqual(still, .paused(.badKey, until: nil), "only key problems count")
+
+        // A new key: the old key's refusal is gone too, so Settings doesn't keep saying it was refused.
+        await router.update(settings: ClaudeSettings(isOn: true), key: ClaudeAPIKey("another-test-key-not-real"), models: [])
+        let failure = await router.lastFailure
+        XCTAssertNil(failure)
+        let fresh = await router.status
+        XCTAssertEqual(fresh, .needsSetup(.modelUnavailable))
+        // The same key again (a model list arriving) keeps what went wrong.
+        await router.noteKeyProblem(ClaudeFailure(kind: .forbidden, httpStatus: 403))
+        await router.update(settings: ClaudeSettings(isOn: true), key: ClaudeAPIKey("another-test-key-not-real"), models: ClaudeFixtures.models)
+        let kept = await router.lastFailure
+        XCTAssertEqual(kept?.kind, .forbidden)
+    }
+
+    func testTheModelListComingBackEndsARefusedKey() async throws {
+        let (router, _, _, _) = await makeRouter()
+        await router.noteKeyProblem(ClaudeFailure(kind: .badKey, httpStatus: 401))
+        // The same key pasted again after fixing it at Anthropic: the list now comes back.
+        await router.noteKeyAccepted()
+        let failure = await router.lastFailure
+        XCTAssertNil(failure, "Settings mustn't keep saying the key was refused")
+        let status = await router.status
+        XCTAssertEqual(status, .on(model: ClaudeFixtures.model("claude-haiku-5-5"), effort: .low))
+        // A pause for another reason isn't the key's to end.
+        await router.noteKeyProblem(ClaudeFailure(kind: .forbidden, httpStatus: 403))
+        await router.noteKeyAccepted()
+        let still = await router.status
+        XCTAssertEqual(still, .paused(.forbidden, until: nil))
+    }
+
+    func testAnAnswerClearsAnOldKeyFailure() async throws {
+        let (router, _, _, _) = await makeRouter([.http(status: 401, body: ClaudeFixtures.error("authentication_error", "invalid x-api-key"),
+                                                        headers: [:]), good])
+        _ = try await router.answer(input)
+        await router.tryAgainNow()
+        _ = try await router.answer(input)
+        let failure = await router.lastFailure
+        XCTAssertNil(failure, "the key works now, so a later setup problem isn't blamed on it")
     }
 
     func testANewKeyEndsATimedPause() async throws {
@@ -691,6 +852,29 @@ final class ClaudeRouterTests: XCTestCase {
         shot.text = String(repeating: "Statement balance due ", count: 30)
         XCTAssertFalse(PictureNeed.wantedOffDevice(shot))
         XCTAssertTrue(PictureNeed.wanted(shot), "Apple on this Mac still gets it")
+    }
+
+    func testAVideoWhoseSpeechWasHeardGoesToClaudeWithoutAPicture() {
+        var video = FileFacts(fileName: "Lecture.mov")
+        XCTAssertTrue(PictureNeed.wantedOffDevice(video), "nothing heard: a frame helps")
+        video.speech = String(repeating: "Today we cover cell division and mitosis ", count: 10)
+        XCTAssertFalse(PictureNeed.wantedOffDevice(video), "the words say enough, so no frame leaves the Mac")
+        XCTAssertTrue(PictureNeed.wanted(video), "Apple on this Mac still gets it")
+    }
+
+    func testFactsKnowWhenSomethingWasReadFromInside() {
+        let outside = FileFacts(fileName: "Statement 4111 1111 1111 1111.pdf", byteCount: 1_000, isScreenshot: true,
+                                downloadedFrom: ["example.com"])
+        XCTAssertFalse(outside.hasReadInside, "the name and details aren't read from inside")
+        var inside = outside
+        inside.pageCount = 2
+        XCTAssertTrue(inside.hasReadInside)
+        inside = outside
+        inside.imageLabels = ["document"]
+        XCTAssertTrue(inside.hasReadInside)
+        inside = outside
+        inside.speech = "hello"
+        XCTAssertTrue(inside.hasReadInside)
     }
 
     func testTryAgainResetsTheBadRequestCount() async throws {
@@ -870,5 +1054,116 @@ final class ClaudeRecordTests: XCTestCase {
         XCTAssertNil(newer.fallbackReason)
         XCTAssertNil(newer.sentText)
         XCTAssertEqual(newer.modelID, "claude-x")
+    }
+}
+
+/// Each kind of question, fed answers Claude should never give but might: every one ends with
+/// Apple's answer for that item (or a safe one), no pause, and the tokens counted.
+final class ClaudeMalformedAnswerTests: XCTestCase {
+    private let folders = [
+        Destination(id: "acme", name: "Acme Inc.", purpose: "Invoices and contracts from Acme"),
+        Destination(id: "bills", name: "Bills", purpose: "Utility and phone bills")
+    ]
+
+    private func makeRouter(_ replies: [FakeClaudeTransport.Reply]) async -> (ClaudeRouter, FakeClaudeTransport, FakeApple, FakeClock) {
+        let transport = FakeClaudeTransport(replies)
+        let apple = FakeApple()
+        let clock = FakeClock()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let router = ClaudeRouter(client: ClaudeClient(transport: transport), apple: apple, calendar: calendar, clock: { clock.now })
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: ClaudeFixtures.models)
+        return (router, transport, apple, clock)
+    }
+
+    private func reply(_ text: String, stopReason: String = "end_turn") -> FakeClaudeTransport.Reply {
+        .http(status: 200, body: ClaudeFixtures.message(text: text, stopReason: stopReason), headers: [:])
+    }
+
+    func testAFolderWhoseNameEndsInAFullStopCanBeChosen() {
+        // The schema offers "Acme Inc." exactly; trimming the stop used to leave no match.
+        XCTAssertEqual(DecisionCheck.destination(for: "Acme Inc.", destinations: folders, locked: [])?.id, "acme")
+        XCTAssertEqual(DecisionCheck.destination(for: "acme inc.", destinations: folders, locked: [])?.id, "acme")
+        XCTAssertEqual(DecisionCheck.destination(for: "\"Bills\".", destinations: folders, locked: [])?.id, "bills")
+        XCTAssertNil(DecisionCheck.destination(for: "Acme", destinations: folders, locked: []))
+        // In quotes, as Apple's model sometimes answers: the stop is part of the name.
+        XCTAssertEqual(DecisionCheck.destination(for: "\"Acme Inc.\"", destinations: folders, locked: [])?.id, "acme")
+        XCTAssertEqual(DecisionCheck.destination(for: "“Acme Inc.”", destinations: folders, locked: [])?.id, "acme")
+        // Two folders "Bills" and "Bills.": each answer picks its own, quoted or not.
+        let twins = [Destination(id: "plain", name: "Bills", purpose: "Bills"), Destination(id: "stop", name: "Bills.", purpose: "Other bills")]
+        XCTAssertEqual(DecisionCheck.destination(for: "Bills", destinations: twins, locked: [])?.id, "plain")
+        XCTAssertEqual(DecisionCheck.destination(for: "Bills.", destinations: twins, locked: [])?.id, "stop")
+        XCTAssertEqual(DecisionCheck.destination(for: "'Bills'", destinations: twins, locked: [])?.id, "plain")
+        XCTAssertEqual(DecisionCheck.destination(for: "\"Bills.\"", destinations: twins, locked: [])?.id, "stop")
+        let facts = FileFacts(fileName: "scan0001.pdf", text: "Acme Inc. invoice for consulting, contract 12")
+        let answer = ModelAnswer(whatItIs: "An invoice from Acme Inc.", name: "Acme invoice", nameConfidence: 90,
+                                 folder: "Acme Inc.", folderConfidence: 95)
+        let checked = ModelDecisionCheck.check(answer, facts: facts, destinations: folders, locked: [])
+        XCTAssertEqual(checked.namedFolderID, "acme")
+        XCTAssertEqual(checked.decision.destinationID, "acme")
+    }
+
+    func testOddFileAnswersAreMadeSafe() async throws {
+        // Extra keys, a folder that isn't offered, a name with path separators and an extension,
+        // and scores outside 0...100 (one a fraction).
+        let odd = """
+        {"whatItIs": "A bill", "name": "../Acme/power bill.docx", "nameConfidence": 0.9, "folder": "Receipts",
+         "folderConfidence": 250, "reasoning": "extra", "folders": ["Bills"]}
+        """
+        let (router, _, apple, _) = await makeRouter([reply(odd)])
+        let input = FileAnswerInput(facts: FileFacts(fileName: "scan0001.pdf", text: "Acme power bill"), instructions: "Rules",
+                                    folderNames: folders.map(\.name))
+        let routed = try await router.answer(input)
+        XCTAssertEqual(routed.provenance.provider, .claude)
+        XCTAssertEqual(apple.calls, 0)
+        XCTAssertEqual(routed.value.folderConfidence, 100)
+        XCTAssertEqual(routed.value.nameConfidence, 1)
+        let checked = ModelDecisionCheck.check(routed.value, facts: input.facts, destinations: folders, locked: [])
+        XCTAssertNil(checked.namedFolderID, "a folder that wasn't offered is no folder")
+        XCTAssertNil(checked.decision.destinationID)
+        XCTAssertFalse(checked.decision.isConfident)
+        XCTAssertNil(checked.decision.proposedName, "a 1% name isn't shown")
+        let named = RenameCheck.acceptedName(original: "scan0001.pdf", proposed: SmartName.clean("../Acme/power bill.docx"))
+        XCTAssertEqual(named, "Acmepower bill.pdf", "no path separators, and the file keeps its own extension")
+    }
+
+    func testBadGroupNoteAndSearchAnswersGoToApple() async throws {
+        let (router, transport, apple, clock) = await makeRouter([
+            reply("not json"),
+            reply(#"{"groups": [{"name": "Denver trip", "files": [1, 2"#, stopReason: "max_tokens"),
+            reply(#"{"groups": [{"name": "Denver trip"}]}"#),
+            reply("  \n "),
+            reply("", stopReason: "refusal"),
+            reply(#"{"words": ["dentist"]}"#),
+            reply(#"{"words": ["dent"#, stopReason: "max_tokens")
+        ])
+        let groupsQuestion = GroupsQuestion(instructions: "Group rules", prompt: "1. a.pdf\n2. b.pdf")
+        for reason in [ClaudeSkipReason.badAnswer, .cutOff, .badAnswer] {
+            let groups = try await router.groups(groupsQuestion)
+            XCTAssertEqual(groups.provenance.provider, .apple)
+            XCTAssertEqual(groups.provenance.fallbackReason, reason)
+            XCTAssertEqual(groups.value, GroupsAnswer(groups: []))
+        }
+        let noteQuestion = NoteQuestion(instructions: "Note rules", prompt: "Folder: Bills")
+        for reason in [ClaudeSkipReason.badAnswer, .refused] {
+            let note = try await router.folderNote(noteQuestion)
+            XCTAssertEqual(note.provenance.provider, .apple)
+            XCTAssertEqual(note.provenance.fallbackReason, reason)
+            XCTAssertEqual(note.value, "none")
+        }
+        let searchQuestion = SearchQuestion(instructions: "Search rules", prompt: "Find: the dentist bill")
+        for reason in [ClaudeSkipReason.badAnswer, .cutOff] {
+            let found = try await router.search(searchQuestion)
+            XCTAssertEqual(found.provenance.provider, .apple)
+            XCTAssertEqual(found.provenance.fallbackReason, reason)
+            XCTAssertEqual(found.value.words, ["apple"])
+        }
+        XCTAssertEqual(apple.calls, 7)
+        XCTAssertEqual(transport.requestCount, 7)
+        let pause = await router.pause
+        XCTAssertNil(pause, "an unusable answer is about one item only")
+        let counts = await router.ledger.month(of: clock.now)["claude-haiku-5-5"]
+        XCTAssertEqual(counts?.calls, 7, "tokens spent on unusable answers still count")
+        XCTAssertEqual(counts?.files, 0)
     }
 }

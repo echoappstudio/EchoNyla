@@ -94,7 +94,8 @@ extension AppModel {
             // when you click Ask (each look is billed to your key).
             let appleOnly = paneUsesApple(url)
             guard appleOnly ? appleReady : aiReady, insight(for: url) == nil else { return }
-            if !appleOnly, claudeAnswers, paneAskedPath != url.path { return }
+            // Claude on counts even before its status has caught up (just after launch or a new key).
+            if !appleOnly, claudeAnswers || claudeSettings.isOn, paneAskedPath != url.path { return }
             paneAsking = true
             _ = await judge(url, facts: facts, appleOnly: appleOnly)
             guard !Task.isCancelled, previewURL == url else { return }
@@ -203,7 +204,30 @@ extension AppModel {
     private func saveInsights() {
         let snapshot = insights
         insightsUnsaved = 0
-        Task.detached(priority: .utility) { snapshot.save() }
+        Self.filesSaveQueue.async { snapshot.save() }
+    }
+
+    /// One queue for the insight and history saves, so they land in the order they were made: an
+    /// older snapshot still being written never ends up on disk after a newer one (the quit save too).
+    static let filesSaveQueue = DispatchQueue(label: "com.echoapps.echonyla.files-state", qos: .utility)
+
+    /// Quitting: what was learned about files and their history since the last save is written now.
+    /// The saves that wait a few seconds would never run. Saves already on their way finish first.
+    func writeFilesStateNow() {
+        if insightsUnsaved > 0 {
+            insightsSaveTask?.cancel()
+            insightsSaveTask = nil
+            insightsUnsaved = 0
+            let snapshot = insights
+            Self.filesSaveQueue.async { snapshot.save() }
+        }
+        if let waiting = historySaveTask {
+            waiting.cancel()
+            historySaveTask = nil
+            let snapshot = history
+            Self.filesSaveQueue.async { snapshot.save() }
+        }
+        Self.filesSaveQueue.sync {}
     }
 
     /// Where a file belongs, for its row and hover card: what Apple Intelligence said, or else what
@@ -258,6 +282,11 @@ extension AppModel {
         favoriteURLs.first { $0.value.path == path }?.key
     }
 
+    /// The favorite folder a file sits in right now (directly, not in a folder inside it), if any.
+    func favoriteID(holding url: URL) -> String? {
+        favoriteID(at: url.standardizedFileURL.deletingLastPathComponent().path)
+    }
+
     /// Up to nine favorite folders for the 1 to 9 keys: the ones you move files into most.
     var quickSortFolders: [FavoriteFolder] {
         var uses: [String: Int] = [:]
@@ -289,8 +318,9 @@ extension AppModel {
         historySaveTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
+            historySaveTask = nil
             let snapshot = history
-            Task.detached(priority: .utility) { snapshot.save() }
+            Self.filesSaveQueue.async { snapshot.save() }
         }
     }
 
@@ -307,7 +337,11 @@ extension AppModel {
             try withAccess(to: receipt.movedURL.deletingLastPathComponent()) { try mover.undo(receipt) }
             handledPaths.insert(receipt.originalURL.path)
             markUndone(receipts: [receipt])
-            if lastMove?.moves.contains(receipt) == true { saveLastMove(nil) }
+            if lastMove?.moves.contains(receipt) == true { saveLastMove(lastMove?.removing([receipt])) }
+            // A name put back: a move of this file now finds it under that name again.
+            if receipt.originalURL.deletingLastPathComponent().path == receipt.movedURL.deletingLastPathComponent().path {
+                followNamePutBack(receipt)
+            }
             if previewURL?.standardizedFileURL.path == event.to { previewURL = receipt.originalURL }
             note("Put back: \(receipt.originalURL.lastPathComponent).")
             files.reloadAll()
@@ -397,7 +431,7 @@ extension AppModel {
 
     /// Moves files and folders to the Trash, as one batch: Undo (or ⌘Z) brings them back. Only the
     /// Trash empties itself, and only when you empty it.
-    func trashItems(_ urls: [URL], detail: String = "Moved to Trash") {
+    func trashItems(_ urls: [URL], detail: String = "Moved to Trash", runID: UUID? = nil, runTitle: String? = nil) {
         var receipts: [FileMoveReceipt] = []
         for url in urls where fileManager.fileExists(atPath: url.path) {
             do {
@@ -407,7 +441,7 @@ extension AppModel {
                 let receipt = FileMoveReceipt(originalURL: url, movedURL: (result as URL?) ?? url)
                 receipts.append(receipt)
                 addActivity(ActivityEntry(kind: .moved, fileName: url.lastPathComponent, detail: detail, destinationName: "Trash",
-                                          receipt: receipt, filePath: receipt.movedURL.path))
+                                          receipt: receipt, filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle))
                 if previewURL?.standardizedFileURL == url.standardizedFileURL { previewURL = nil }
             } catch {
                 userError = "Could not move \(url.lastPathComponent) to Trash: \(error.localizedDescription)"

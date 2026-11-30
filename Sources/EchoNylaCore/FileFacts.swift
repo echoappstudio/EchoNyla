@@ -91,6 +91,12 @@ public struct FileFacts: Equatable, Sendable {
             || !imageLabels.isEmpty || !downloadedFrom.isEmpty
     }
 
+    /// True when anything here was read from inside the file (its text, speech, what's in a
+    /// picture, names, language or page count), which only happens with "Look inside files" on.
+    public var hasReadInside: Bool {
+        !text.isEmpty || !speech.isEmpty || !imageLabels.isEmpty || !names.isEmpty || language != nil || pageCount != nil
+    }
+
     /// The facts as Apple Intelligence sees them. Long numbers (account, card, order and phone
     /// numbers) are hidden, and the text is shortened.
     public func promptText(textLimit: Int = 1_200) -> String {
@@ -101,13 +107,16 @@ public struct FileFacts: Equatable, Sendable {
         if !imageLabels.isEmpty { lines.append("The image shows: \(TextTools.promptLine(imageLabels.joined(separator: ", ")))") }
         if !names.isEmpty { lines.append("Names in it: \(TextTools.redactLongNumbers(TextTools.promptLine(names.joined(separator: ", "))))") }
         if let language { lines.append("Language: \(language)") }
-        let cleanText = TextTools.collapseWhitespace(text)
+        // Invisible marks go first: a zero-width space or soft hyphen between digit groups would
+        // otherwise split a card number into short pieces that each stay.
+        let cleanText = TextTools.promptLine(text)
         if !cleanText.isEmpty {
-            lines.append("Text inside the file (start): \(TextTools.redactLongNumbers(String(cleanText.prefix(textLimit))))")
+            // Numbers are hidden before the text is cut, so a card number at the cut can't keep half its digits.
+            lines.append("Text inside the file (start): \(String(TextTools.redactLongNumbers(cleanText).prefix(textLimit)))")
         }
-        let cleanSpeech = TextTools.collapseWhitespace(speech)
+        let cleanSpeech = TextTools.promptLine(speech)
         if !cleanSpeech.isEmpty {
-            lines.append("Spoken in the first minute: \(TextTools.redactLongNumbers(String(cleanSpeech.prefix(textLimit))))")
+            lines.append("Spoken in the first minute: \(String(TextTools.redactLongNumbers(cleanSpeech).prefix(textLimit)))")
         }
         return lines.joined(separator: "\n")
     }
@@ -127,12 +136,17 @@ public enum TextTools {
     }
 
     /// Hides account, card, phone and ID numbers so they never reach the model: a run of 5 or more
-    /// digits, or digits broken up by spaces, dashes, dots, slashes or brackets ("4111 1111 1111 1111",
+    /// digits, or digits broken up by spaces, dashes, dots, slashes, underscores or brackets ("4111 1111 1111 1111",
     /// "123-45-6789", "(555) 123-4567") that come to 9 or more in all, become # signs. Dates
     /// ("2026-11-29") and amounts ("1,234.56") stay. Digits in any script count.
     public static func redactLongNumbers(_ text: String, minimumRun: Int = 5, minimumSpread: Int = 9) -> String {
         let characters = Array(text)
-        let separators: Set<Character> = [" ", "-", ".", "/", "(", ")", "\u{2010}", "\u{2011}", "\u{2013}", "\u{00A0}"]
+        // Spaces of any width (no-break, thin, figure, ideographic) and dashes of any kind (figure,
+        // en, em, minus, full-width), so "4111 1111 1111 1111" with thin spaces or em dashes is one number.
+        let spaces: Set<Character> = [" ", "\u{00A0}", "\u{2007}", "\u{2009}", "\u{202F}", "\u{3000}"]
+        let dashes: Set<Character> = ["-", "\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2212}", "\u{FF0D}"]
+        let closing: Set<Character> = [")", "\u{FF09}"]
+        let separators = spaces.union(dashes).union(closing).union([".", "/", "(", "_", "\u{FF0E}", "\u{FF0F}", "\u{FF08}"])
         // A digit with a mark on it ("4" plus an accent) or a superscript is still a digit.
         func isDigit(_ character: Character) -> Bool {
             guard let first = character.unicodeScalars.first else { return false }
@@ -146,9 +160,11 @@ public enum TextTools {
                 index += 1
                 continue
             }
-            // The whole number: digit groups joined by at most two separators in a row.
+            // The whole number: digit groups joined by at most three separators in a row.
             var cursor = index, end = index, digits = 0, run = 0, longestRun = 0
             var groups: [Int] = []
+            // The separators before the current group: "." before two digits is an amount's cents.
+            var before: [Character] = []
             while cursor < characters.count {
                 if isDigit(characters[cursor]) {
                     digits += 1
@@ -160,19 +176,40 @@ public enum TextTools {
                     continue
                 }
                 var gap = cursor
-                while gap < characters.count, gap - cursor < 2, separators.contains(characters[gap]) { gap += 1 }
+                while gap < characters.count, gap - cursor < 3, separators.contains(characters[gap]) { gap += 1 }
                 guard gap > cursor, gap < characters.count, isDigit(characters[gap]) else { break }
-                // A plain space joins only groups of the same size ("4111 1111", "06 12"), or follows a
-                // bracket ("(555) 123"): a column of amounts ("12.50 3.25 8.99") is separate numbers.
-                let between = characters[cursor..<gap]
-                if between.allSatisfy({ $0 == " " || $0 == "\u{00A0}" }) {
+                // A plain space joins groups of the same size ("4111 1111", "06 12") or of two to four
+                // digits ("415 555 0123", "123 45 6789"), or follows a bracket ("(555) 123"): a column of
+                // amounts ("12.50 3.25 8.99") is separate numbers.
+                let between = Array(characters[cursor..<gap])
+                if between.allSatisfy({ spaces.contains($0) }) {
+                    // "12.50 125.00": a space after cents ends the amount.
+                    guard !(run == 2 && before == ["."]) else { break }
                     var next = gap
                     while next < characters.count, isDigit(characters[next]) { next += 1 }
-                    guard run >= 2, next - gap == run else { break }
-                } else if between.contains(" ") || between.contains("\u{00A0}"), !between.contains(")") {
-                    break
+                    let following = next - gap
+                    let sameOrShort = run >= 2 && (following == run || ((2...4).contains(run) && (2...4).contains(following)))
+                    // A run of 5 or more is hidden anyway, so the groups before it go with it
+                    // ("030 12345678", "4222 2222 22222"), unless they are a date or a year ("2026-11-29 100234").
+                    // (Once a long run is in, the number is hidden anyway: no need to look at it all again.)
+                    let beforeLong = run >= 2 && following >= minimumRun
+                        && (longestRun >= minimumRun || !Self.looksLikeDatesOrCounts(String(characters[index..<cursor]), groups: groups))
+                    // "+33 6 12 34 56 78": a lone digit before pairs.
+                    let loneBeforePair = run == 1 && following == 2
+                    // Amex and Diners: "3782 822463 10005", "3056 930902 5904". (Indexed: `suffix(2) == [4, 6]`
+                    // copies every group so far, which made long lists of numbers slow.)
+                    let cardEnd = groups.count >= 2 && groups[groups.count - 2] == 4 && groups[groups.count - 1] == 6
+                        && (4...5).contains(following)
+                    // UK mobiles: "07700 900 123".
+                    let mobileEnd = run >= minimumRun && following == 3 && next + 1 < characters.count
+                        && spaces.contains(characters[next]) && isDigit(characters[next + 1])
+                    guard sameOrShort || beforeLong || loneBeforePair || cardEnd || mobileEnd else { break }
+                } else if between.contains(where: { spaces.contains($0) }), !between.contains(where: { closing.contains($0) }) {
+                    // A dash with a space on each side ("4111 - 1111") joins like a dash.
+                    guard between.count == 3, spaces.contains(between[0]), dashes.contains(between[1]), spaces.contains(between[2]) else { break }
                 }
                 run = 0
+                before = between
                 cursor = gap
             }
             // Dates, years and short counts ("2026-11-29 3 items", "2019 2020 2021", "5 10 15 20")
@@ -180,7 +217,9 @@ public enum TextTools {
             // or at most four groups.
             let span = String(characters[index..<end])
             let spread = digits >= minimumSpread && !Self.looksLikeDatesOrCounts(span, groups: groups)
-            if longestRun >= minimumRun || spread {
+            if (longestRun >= minimumRun || spread)
+                && !Self.isZipCode(characters, from: index, to: end, groups: groups)
+                && !Self.isCompactDate(characters, from: index, to: end, groups: groups) {
                 result += String(repeating: "#", count: digits)
             } else {
                 result += String(characters[index..<end])
@@ -197,15 +236,76 @@ public enum TextTools {
         return numbers.contains(where: isYear) || numbers.count <= 4
     }
 
+    private static let stateCodes: Set<String> = Set(("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO "
+        + "MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR VI GU AS MP AA AE AP")
+        .split(separator: " ").map(String.init))
+
+    /// "Springfield, IL 62704", "CA 90210-1234": a ZIP code after a state is an address, not an account.
+    private static func isZipCode(_ characters: [Character], from start: Int, to end: Int, groups: [Int]) -> Bool {
+        guard groups == [5] || (groups == [5, 4] && characters[start + 5] == "-" && end - start == 10),
+              start >= 3, characters[start - 1] == " " else { return false }
+        let state = String(characters[start - 3..<start - 1])
+        guard stateCodes.contains(state) else { return false }
+        return start == 3 || characters[start - 4] == " " || characters[start - 4] == ","
+    }
+
+    /// "IMG_20261129_143005.jpg", "PXL_20261129_143005123", "Scan_20261129.pdf": a date (and time) written
+    /// without separators, as phones and scanners name files. A lone 8-digit date only counts glued to a
+    /// word by "_" or "-" or a letter, so "Account 20150612" stays hidden.
+    private static func isCompactDate(_ characters: [Character], from start: Int, to end: Int, groups: [Int]) -> Bool {
+        func value(_ from: Int, _ count: Int) -> Int? {
+            var total = 0
+            for offset in 0..<count {
+                guard from + offset < characters.count, let digit = characters[from + offset].wholeNumberValue,
+                      characters[from + offset].isASCII else { return nil }
+                total = total * 10 + digit
+            }
+            return total
+        }
+        guard groups.first == 8, let year = value(start, 4), let month = value(start + 4, 2), let day = value(start + 6, 2),
+              (1970...2099).contains(year), (1...12).contains(month), (1...31).contains(day) else { return false }
+        switch groups.count {
+        case 1:
+            let glue: (Character) -> Bool = { $0 == "_" || $0 == "-" || $0.isLetter }
+            return (start > 0 && glue(characters[start - 1])) || (end < characters.count && glue(characters[end]))
+        case 2:
+            guard [6, 9].contains(groups[1]), let hour = value(end - groups[1], 2), let minute = value(end - groups[1] + 2, 2),
+                  let second = value(end - groups[1] + 4, 2) else { return false }
+            return hour <= 23 && minute <= 59 && second <= 59
+        default:
+            return false
+        }
+    }
+
     /// The text without control, format (zero-width, right-to-left override) or other invisible
     /// characters, which could disguise a name or a message.
     public static func removingInvisibles(_ text: String) -> String {
         var kept = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars {
-            if scalar == "\n" || scalar == "\t" || scalar == "\r" { kept.append(" "); continue }
+        let scalars = Array(text.unicodeScalars)
+        var index = 0
+        while index < scalars.count {
+            let scalar = scalars[index]
+            index += 1
+            // Page breaks ("\f" from Word and RTF files) and other line breaks keep the words apart.
+            if ["\n", "\t", "\r", "\u{0B}", "\u{0C}", "\u{85}"].contains(scalar) { kept.append(" "); continue }
             // Joiners stay: emoji like 👨‍👩‍👧 and Persian or Indic names need them.
             if scalar == "\u{200C}" || scalar == "\u{200D}" { kept.append(scalar); continue }
+            // The flags of England, Scotland and Wales are 🏴 plus a short code in invisible tag letters
+            // ("gbsct") and an end tag. Only that shape stays: other tags could hide a message.
+            if scalar == "\u{1F3F4}" {
+                kept.append(scalar)
+                var end = index
+                while end < scalars.count, end - index < 6,
+                      (0xE0030...0xE0039).contains(scalars[end].value) || (0xE0061...0xE007A).contains(scalars[end].value) { end += 1 }
+                if end - index >= 3, end < scalars.count, scalars[end] == "\u{E007F}" {
+                    kept.append(contentsOf: scalars[index...end])
+                    index = end + 1
+                }
+                continue
+            }
             if CharacterSet.controlCharacters.contains(scalar) { continue }
+            // Hangul fillers and the blank Braille cell count as letters but show nothing.
+            if ["\u{115F}", "\u{1160}", "\u{3164}", "\u{FFA0}", "\u{2800}"].contains(scalar) { continue }
             kept.append(scalar)
         }
         return String(kept)
@@ -244,7 +344,10 @@ public enum TextTools {
     public static func host(fromWhereFrom value: String) -> String? {
         guard let components = URLComponents(string: value.trimmingCharacters(in: .whitespaces)),
               let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              var host = components.host?.lowercased(), !host.isEmpty else { return nil }
+              var host = components.host?.lowercased(), !host.isEmpty,
+              // The host comes back decoded: "%0A" would put a line break in the prompt.
+              host.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || ".-_:[]".unicodeScalars.contains($0) })
+        else { return nil }
         if host.hasPrefix("www.") { host.removeFirst(4) }
         return host
     }

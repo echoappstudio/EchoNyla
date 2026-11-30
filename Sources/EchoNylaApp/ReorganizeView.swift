@@ -120,7 +120,9 @@ struct ReorganizeTab: View {
         case (false, false):
             text = "Moving and renaming by themselves are off in Settings, so nothing changes until you approve it on this page."
         }
-        if model.reorganizeRun?.hasChanges == true {
+        if model.reorganizeRun?.wasCutShort == true {
+            text += " The last run didn't finish, so this one carries on from it, and Undo All puts back both."
+        } else if model.reorganizeRun?.hasChanges == true {
             text += " Starting again replaces the last run's Undo All."
         }
         if model.claudeAnswers {

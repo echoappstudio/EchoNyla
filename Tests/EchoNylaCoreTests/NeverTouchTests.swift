@@ -190,6 +190,18 @@ final class NeverTouchTests: XCTestCase {
         XCTAssertTrue(settings.isAllowed("/a/b"))
     }
 
+    func testForgetMissingDropsGoneFoldersAndShowsTheMarkerThereNow() throws {
+        try file("Documents/Site/CLAUDE.md")
+        try folder("Documents/Plain")
+        var settings = NeverTouchSettings(found: [
+            NeverTouchFound(path: path("Documents/Site"), marker: ".git"),
+            NeverTouchFound(path: path("Documents/Plain"), marker: ".git"),
+            NeverTouchFound(path: path("Documents/Gone"), marker: ".git"),
+        ])
+        settings.forgetMissing()
+        XCTAssertEqual(settings.found, [NeverTouchFound(path: path("Documents/Site"), marker: "CLAUDE.md")])
+    }
+
     func testReasonLabels() {
         XCTAssertEqual(NeverTouchReason.automatic(folder: "/x", marker: ".git").label, "has .git")
         XCTAssertEqual(NeverTouchReason.listed(folder: "/x").label, "On your list")

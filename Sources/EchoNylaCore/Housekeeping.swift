@@ -64,7 +64,7 @@ public enum CleanupFolders {
 }
 
 /// Recognises a file you moved yourself, in Finder, from a watched folder into one of your favorite
-/// folders: the same name and size turning up there. That move counts as your choice, so EchoNyla
+/// folders: the same name, size and date turning up there. That move counts as your choice, so EchoNyla
 /// learns from it as it does from a click on "Move to".
 public enum FinderMoveMatcher {
     public struct Candidate: Equatable, Sendable {
@@ -82,6 +82,9 @@ public enum FinderMoveMatcher {
         let name = URL(fileURLWithPath: departed.path).lastPathComponent
         let matches = Set(candidates.filter { candidate in
             URL(fileURLWithPath: candidate.file.path).lastPathComponent == name && candidate.file.size == departed.size
+                // A move keeps the file's date. An older copy already in a folder (the same download
+                // again, trashed) has another date, and isn't a move you made.
+                && abs(candidate.file.modified.timeIntervalSince(departed.modified)) <= 2
         }.map(\.destinationID))
         return matches.count == 1 ? matches.first : nil
     }
@@ -154,16 +157,17 @@ public enum SetupSuggestions {
     /// The prompt for a drafted "What goes here" note: the folder's name and some of its file names.
     public static func notePrompt(folderName: String, fileNames: [String]) -> String {
         let names = fileNames.prefix(15).map { "- " + TextTools.redactLongNumbers(TextTools.promptLine($0)) }.joined(separator: "\n")
-        return "Folder: \(TextTools.redactLongNumbers(folderName))\nFiles in it:\n\(names)"
+        return "Folder: \(TextTools.redactLongNumbers(TextTools.promptLine(folderName)))\nFiles in it:\n\(names)"
     }
 
     /// A drafted note made safe to show: one line, no quotes, at most 120 characters, ending without
     /// a full stop. Nil when nothing useful is left.
     public static func cleanNote(_ text: String) -> String? {
-        var line = TextTools.collapseWhitespace(text)
+        // No invisible marks, and no "#####" the model copied from a hidden number.
+        var line = TextTools.promptLine(TextTools.removeNumberMasks(text))
             .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”‘’ ").union(.whitespacesAndNewlines))
         if line.lowercased().hasPrefix("note:") { line = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
-        while line.hasSuffix(".") { line.removeLast() }
+        while line.hasSuffix(".") { line = String(line.dropLast()).trimmingCharacters(in: .whitespaces) }
         guard line.count >= 3, line.lowercased() != "none", line.lowercased() != "unknown" else { return nil }
         return line.count > 120 ? String(line.prefix(120)).trimmingCharacters(in: .whitespaces) : line
     }
