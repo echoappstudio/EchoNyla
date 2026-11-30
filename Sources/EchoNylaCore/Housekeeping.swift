@@ -64,7 +64,7 @@ public enum CleanupFolders {
 }
 
 /// Recognises a file you moved yourself, in Finder, from a watched folder into one of your favorite
-/// folders: the same name and size turning up there. That move counts as your choice, so EchoNyla
+/// folders: the same name, size and date turning up there. That move counts as your choice, so EchoNyla
 /// learns from it as it does from a click on "Move to".
 public enum FinderMoveMatcher {
     public struct Candidate: Equatable, Sendable {
@@ -82,6 +82,9 @@ public enum FinderMoveMatcher {
         let name = URL(fileURLWithPath: departed.path).lastPathComponent
         let matches = Set(candidates.filter { candidate in
             URL(fileURLWithPath: candidate.file.path).lastPathComponent == name && candidate.file.size == departed.size
+                // A move keeps the file's date. An older copy already in a folder (the same download
+                // again, trashed) has another date, and isn't a move you made.
+                && abs(candidate.file.modified.timeIntervalSince(departed.modified)) <= 2
         }.map(\.destinationID))
         return matches.count == 1 ? matches.first : nil
     }

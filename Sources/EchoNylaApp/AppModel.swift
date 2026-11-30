@@ -1486,11 +1486,12 @@ final class AppModel {
         scheduleNextWatchCheck()
     }
 
-    /// A new file that left a watched folder without EchoNyla moving it: if the same file (name and
-    /// size) is now in exactly one favorite folder, you moved it there in Finder. That counts as your
+    /// A new file that left a watched folder without EchoNyla moving it: if the same file (name, size
+    /// and date) is now in exactly one favorite folder, you moved it there in Finder. That counts as your
     /// choice, as a click on "Move to" does.
     private func learnFromFinderMoves(_ departed: [FileSnapshot]) {
-        let candidates = departed.filter { !appMovedPaths.contains($0.path) }
+        // A file from a Never Touch folder isn't kept as an example: its name would reach Claude later.
+        let candidates = departed.filter { !appMovedPaths.contains($0.path) && !isProtected(URL(fileURLWithPath: $0.path), isFolder: false) }
         guard !candidates.isEmpty, !favoriteFolders.isEmpty else { return }
         var inFavorites: [FinderMoveMatcher.Candidate] = []
         for folder in favoriteFolders {
@@ -2402,11 +2403,18 @@ final class AppModel {
         guard var run = reorganizeRun, run.hasChanges, !isReorganizing else { return }
         var undone = 0
         var failed = 0
+        // Moves you approved on the Reorganize page were learned from; put back, they teach nothing.
+        let folderIDs = Dictionary(favoriteURLs.map { ($0.value.path, $0.key) }, uniquingKeysWith: { first, _ in first })
+        var unlearned: [(destinationID: String, fileName: String)] = []
         for receipt in run.changes.reversed() {
             do {
                 try mover.undo(receipt)
                 handledPaths.insert(receipt.originalURL.path)
                 historyUndone([receipt])
+                let folder = receipt.movedURL.deletingLastPathComponent().standardizedFileURL.path
+                if folder != receipt.originalURL.deletingLastPathComponent().standardizedFileURL.path, let id = folderIDs[folder] {
+                    unlearned.append((id, receipt.movedURL.lastPathComponent))
+                }
                 // A name put back: a move in Activity of this file finds it under that name again.
                 if receipt.originalURL.deletingLastPathComponent().path == receipt.movedURL.deletingLastPathComponent().path {
                     followNamePutBack(receipt)
@@ -2415,6 +2423,11 @@ final class AppModel {
             } catch {
                 failed += 1
             }
+        }
+        let kept = LearningRecord.forgetting(learning, undone: unlearned)
+        if kept.count != learning.count {
+            learning = kept
+            persist(learning, key: Keys.learning)
         }
         for folder in run.createdFolders.reversed() { removeFolderIfEmpty(folder) }
         let added = Set(run.addedFavoriteIDs)

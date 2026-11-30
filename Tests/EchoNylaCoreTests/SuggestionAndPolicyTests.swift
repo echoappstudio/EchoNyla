@@ -40,6 +40,39 @@ final class SuggestionAndPolicyTests: XCTestCase {
         XCTAssertTrue(suggestion?.reason.localizedCaseInsensitiveContains("rule") == true)
     }
 
+    func testARuleWithNoTypeAndNoWordMatchesNothing() {
+        // Saved from "," or "." in the rule editor: it must not send every file to that folder.
+        let destinations = [Destination(id: "bills", name: "Bills"), Destination(id: "shots", name: "Screenshots")]
+        let rules = [DestinationRule(name: "Oops", extensions: [".", " "], keywords: [" "], destinationID: "bills")]
+        XCTAssertTrue(rules[0].extensions.isEmpty && rules[0].keywords.isEmpty)
+        let ranked = SuggestionEngine.suggestRanked(fileName: "Holiday photo.jpg", destinations: destinations, rules: rules, learning: [])
+        XCTAssertNil(ranked)
+        let decision = AutoMovePolicy.decide(fileName: "Holiday photo.jpg", local: ranked, ai: nil, aiHadContentEvidence: false,
+                                             autoMoveEnabled: true, locked: [])
+        XCTAssertEqual(decision, .suggest(destinationID: nil, reason: "No confident match. Choose a folder."))
+        // A real rule still works next to it.
+        let both = rules + [DestinationRule(name: "Bills", extensions: ["pdf"], destinationID: "bills")]
+        XCTAssertEqual(SuggestionEngine.suggestRanked(fileName: "x.pdf", destinations: destinations, rules: both, learning: [])?.strength, .rule)
+    }
+
+    func testUndoingReorganizeMovesForgetsWhatTheyTaught() {
+        // Three Acme files moved to Clients by Deep Reorganize taught a pattern; once they're put
+        // back, the next Acme file isn't moved there by itself.
+        let destinations = [Destination(id: "clients", name: "Clients")]
+        let names = ["Acme brief one.pdf", "Acme logo notes.pdf", "Acme kickoff.pdf"]
+        var learning = names.map {
+            LearningRecord(fileExtension: "pdf", tokens: SuggestionEngine.filenameTokens($0), destinationID: "clients", sampleName: $0)
+        }
+        let mine = LearningRecord(fileExtension: "pdf", tokens: ["acme"], destinationID: "clients", sampleName: "Acme contract.pdf")
+        learning.append(mine)
+        XCTAssertEqual(SuggestionEngine.suggestRanked(fileName: "Acme invoice.pdf", destinations: destinations, rules: [],
+                                                      learning: learning)?.strength, .learned)
+        let kept = LearningRecord.forgetting(learning, undone: names.map { ("clients", $0) } + [("other", "Acme contract.pdf")])
+        XCTAssertEqual(kept, [mine])
+        XCTAssertNil(SuggestionEngine.suggestRanked(fileName: "Acme invoice.pdf", destinations: destinations, rules: [], learning: kept))
+        XCTAssertEqual(LearningRecord.forgetting(learning, undone: []), learning)
+    }
+
     func testLearningUsesExtensionAndFilenameTokens() {
         let destinations = [Destination(id: "taxes", name: "Taxes")]
         let learning = [
