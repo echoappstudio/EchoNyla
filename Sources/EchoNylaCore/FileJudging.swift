@@ -67,10 +67,11 @@ public enum PictureNeed {
 
     /// Whether a picture also goes to Claude, off this Mac: only when the words don't say enough,
     /// for pictures and videos too. A screenshot whose text was read goes as text only, where long
-    /// numbers are hidden; a picture would carry them.
+    /// numbers are hidden; a picture would carry them. A video's words are what's said in it.
     public static func wantedOffDevice(_ facts: FileFacts) -> Bool {
         switch facts.kind {
-        case .image, .video: return letters(in: facts.text) < enoughLetters
+        case .image: return letters(in: facts.text) < enoughLetters
+        case .video: return letters(in: facts.text + " " + facts.speech) < enoughLetters
         default: return wanted(facts)
         }
     }
