@@ -32,6 +32,13 @@ public enum AutoMovePolicy {
         partialDownloadExtensions.contains(URL(fileURLWithPath: fileName).pathExtension.lowercased())
     }
 
+    /// True for the empty stand-in a browser makes under the final name while the real download is
+    /// still written beside it (Firefox's "Report.pdf" next to "Report.pdf.part"). The finished file
+    /// replaces it, so moving it early would sort an empty file and leave the real one behind.
+    public static func isWaitingForDownload(fileName: String, siblingNames: Set<String>) -> Bool {
+        partialDownloadExtensions.contains { siblingNames.contains(fileName + "." + $0) }
+    }
+
     public static func isIgnored(fileName: String) -> Bool {
         fileName.hasPrefix(".") || ignoredExtensions.contains(URL(fileURLWithPath: fileName).pathExtension.lowercased())
     }
@@ -119,10 +126,12 @@ public struct FolderWatchState: Sendable {
         }
         var present: Set<String> = []
         var ready: [String] = []
+        let names = Set(files.map { ($0.path as NSString).lastPathComponent })
         for file in files {
             present.insert(file.path)
             if var entry = tracked[file.path] {
-                if entry.size != file.size || entry.modified != file.modified {
+                let downloading = AutoMovePolicy.isWaitingForDownload(fileName: (file.path as NSString).lastPathComponent, siblingNames: names)
+                if entry.size != file.size || entry.modified != file.modified || downloading {
                     entry.size = file.size
                     entry.modified = file.modified
                     entry.stableSince = now

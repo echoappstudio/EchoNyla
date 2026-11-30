@@ -2788,12 +2788,14 @@ final class AppModel {
             let installedApps = isDownloads ? installedApplications(in: applicationsURL) : []
             let policy = TrashPolicy()
 
+            let names = Set(urls.map(\.lastPathComponent))
             for url in urls {
                 guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
                       values.isRegularFile == true,
                       values.isSymbolicLink != true,
                       // Still downloading: moving or renaming it would break the download.
-                      !AutoMovePolicy.isPartialDownload(fileName: url.lastPathComponent) else { continue }
+                      !AutoMovePolicy.isPartialDownload(fileName: url.lastPathComponent),
+                      !AutoMovePolicy.isWaitingForDownload(fileName: url.lastPathComponent, siblingNames: names) else { continue }
                 if checker.isProtected(url, isFolder: false) {
                     cleanupProtectedCount += 1
                     continue

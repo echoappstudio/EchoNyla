@@ -179,7 +179,10 @@ public struct FileMoveService {
         guard fileManager.fileExists(atPath: folderURL.path),
               let contents = try? fileManager.contentsOfDirectory(atPath: folderURL.path),
               contents.allSatisfy({ $0 == ".DS_Store" }) else { return }
-        try? fileManager.removeItem(at: folderURL)
+        // Only .DS_Store goes, then the folder only while it's still empty (rmdir refuses otherwise),
+        // so a file that arrives in between is never deleted with it.
+        if !contents.isEmpty { try? fileManager.removeItem(at: folderURL.appendingPathComponent(".DS_Store")) }
+        _ = folderURL.withUnsafeFileSystemRepresentation { path in path.map { rmdir($0) } }
     }
 
     private func uniqueDestination(for sourceURL: URL, in folderURL: URL) -> URL {
@@ -188,11 +191,26 @@ public struct FileMoveService {
         var candidate = folderURL.appendingPathComponent(sourceURL.lastPathComponent)
         var suffix = 2
 
-        while fileManager.fileExists(atPath: candidate.path) {
-            let filename = ext.isEmpty ? "\(name) \(suffix)" : "\(name) \(suffix).\(ext)"
-            candidate = folderURL.appendingPathComponent(filename)
+        while isTaken(candidate) {
+            let ending = ext.isEmpty ? " \(suffix)" : " \(suffix).\(ext)"
+            candidate = folderURL.appendingPathComponent(Self.fitting(name, before: ending) + ending)
             suffix += 1
         }
         return candidate
+    }
+
+    /// True when anything has this name, a broken symlink included (`fileExists` follows links and
+    /// misses one, and the move would then fail instead of taking the next number).
+    private func isTaken(_ url: URL) -> Bool {
+        fileManager.fileExists(atPath: url.path) || (try? fileManager.attributesOfItem(atPath: url.path)) != nil
+    }
+
+    /// `stem`, shortened when needed so `stem + ending` stays within the 255 bytes macOS allows in a
+    /// name (counted decomposed, as the disk may keep it). Otherwise "Report 2.pdf" can't be made.
+    static func fitting(_ stem: String, before ending: String, limit: Int = 255) -> String {
+        func bytes(_ text: String) -> Int { text.decomposedStringWithCanonicalMapping.utf8.count }
+        var stem = stem
+        while !stem.isEmpty, bytes(stem + ending) > limit { stem.removeLast() }
+        return stem
     }
 }

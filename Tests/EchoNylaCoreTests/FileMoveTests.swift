@@ -356,4 +356,90 @@ final class FileMoveTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: box.source.appendingPathComponent("c.pdf").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: made.path), "a folder with only .DS_Store left goes")
     }
+
+    func testBrokenSymlinkAtTheDestinationTakesTheNextNumber() throws {
+        let box = try makeSandbox()
+        let file = box.source.appendingPathComponent("Report.pdf")
+        try Data("real".utf8).write(to: file)
+        let link = box.destination.appendingPathComponent("Report.pdf")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/EchoNylaTest")
+
+        let receipt = try FileMoveService().move(file, to: box.destination)
+        XCTAssertEqual(receipt.movedURL.lastPathComponent, "Report 2.pdf")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), "/nonexistent/EchoNylaTest", "the link is left as it was")
+        XCTAssertEqual(try Data(contentsOf: receipt.movedURL), Data("real".utf8))
+    }
+
+    func testLongNameStillGetsANumberWithin255Bytes() throws {
+        let box = try makeSandbox()
+        // 251 bytes of "é" (decomposed, 3 bytes each) and "ab", then ".pdf": 255 in all.
+        let stem = String(repeating: "e\u{301}", count: 83) + "ab"
+        let name = stem + ".pdf"
+        XCTAssertEqual(name.utf8.count, 255)
+        try Data("old".utf8).write(to: box.destination.appendingPathComponent(name))
+        let file = box.source.appendingPathComponent(name)
+        try Data("new".utf8).write(to: file)
+
+        let receipt = try FileMoveService().move(file, to: box.destination)
+        XCTAssertLessThanOrEqual(receipt.movedURL.lastPathComponent.decomposedStringWithCanonicalMapping.utf8.count, 255)
+        XCTAssertTrue(receipt.movedURL.lastPathComponent.hasSuffix(" 2.pdf"))
+        XCTAssertEqual(try Data(contentsOf: receipt.movedURL), Data("new".utf8))
+        XCTAssertEqual(try Data(contentsOf: box.destination.appendingPathComponent(name)), Data("old".utf8), "nothing is replaced")
+        XCTAssertEqual(FileMoveService.fitting("Report", before: " 2.pdf"), "Report")
+    }
+
+    func testRenameToANameTakenInOtherUnicodeFormNeverReplacesIt() throws {
+        let box = try makeSandbox()
+        let other = box.source.appendingPathComponent("Caf\u{e9}.pdf")
+        try Data("keep".utf8).write(to: other)
+        let file = box.source.appendingPathComponent("scan.pdf")
+        try Data("scan".utf8).write(to: file)
+
+        let receipt = try FileMoveService().rename(file, to: "Cafe\u{301}.pdf")
+        XCTAssertEqual(receipt.movedURL.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping, "Caf\u{e9} 2")
+        XCTAssertEqual(try Data(contentsOf: other), Data("keep".utf8))
+    }
+
+    func testMoveIntoTheSameFolderSpelledThroughPrivateVarIsRefused() throws {
+        let box = try makeSandbox()
+        let file = box.source.appendingPathComponent("a.pdf")
+        try Data("a".utf8).write(to: file)
+        let path = box.source.path
+        let other = path.hasPrefix("/private/") ? String(path.dropFirst("/private".count)) : "/private" + path
+        guard FileManager.default.fileExists(atPath: other) else { throw XCTSkip("no /private spelling for the temporary folder") }
+
+        XCTAssertThrowsError(try FileMoveService().move(file, to: URL(fileURLWithPath: other, isDirectory: true)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testEmptyFolderRemovalKeepsAFileThatArrived() throws {
+        let box = try makeSandbox()
+        let made = box.destination.appendingPathComponent("Made", isDirectory: true)
+        try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        try Data().write(to: made.appendingPathComponent(".DS_Store"))
+        FileMoveService().removeFolderIfEmpty(made)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: made.path))
+
+        // A folder with a file in it is never removed.
+        try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: made.appendingPathComponent("new.pdf"))
+        FileMoveService().removeFolderIfEmpty(made)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: made.appendingPathComponent("new.pdf").path))
+    }
+
+    func testFirefoxStandInWaitsUntilTheDownloadIsDone() {
+        let start = Date()
+        var state = FolderWatchState()
+        state.baseline([], now: start)
+        let standIn = FileSnapshot(path: "/D/Report.pdf", size: 0, modified: start)
+        let part = FileSnapshot(path: "/D/Report.pdf.part", size: 500, modified: start)
+        XCTAssertEqual(state.update([standIn, part], now: start), [])
+        XCTAssertFalse(state.update([standIn, part], now: start.addingTimeInterval(60)).contains(standIn.path), "not sorted while .part is beside it")
+        // Done: the real file replaces the stand-in, and is sorted once it settles.
+        let done = FileSnapshot(path: "/D/Report.pdf", size: 900, modified: start.addingTimeInterval(61))
+        XCTAssertEqual(state.update([done], now: start.addingTimeInterval(61)), [])
+        XCTAssertEqual(state.update([done], now: start.addingTimeInterval(90)), ["/D/Report.pdf"])
+        XCTAssertTrue(AutoMovePolicy.isWaitingForDownload(fileName: "a.zip", siblingNames: ["a.zip.crdownload"]))
+        XCTAssertFalse(AutoMovePolicy.isWaitingForDownload(fileName: "a.zip", siblingNames: ["a.zip", "b.zip.part"]))
+    }
 }
