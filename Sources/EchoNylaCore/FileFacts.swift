@@ -182,7 +182,19 @@ public enum TextTools {
                     var next = gap
                     while next < characters.count, isDigit(characters[next]) { next += 1 }
                     let following = next - gap
-                    guard run >= 2, following == run || ((2...4).contains(run) && (2...4).contains(following)) else { break }
+                    let sameOrShort = run >= 2 && (following == run || ((2...4).contains(run) && (2...4).contains(following)))
+                    // A run of 5 or more is hidden anyway, so the groups before it go with it
+                    // ("030 12345678", "4222 2222 22222"), unless they are a date or a year ("2026-11-29 100234").
+                    let beforeLong = run >= 2 && following >= minimumRun
+                        && !Self.looksLikeDatesOrCounts(String(characters[index..<cursor]), groups: groups)
+                    // "+33 6 12 34 56 78": a lone digit before pairs.
+                    let loneBeforePair = run == 1 && following == 2
+                    // Amex and Diners: "3782 822463 10005", "3056 930902 5904".
+                    let cardEnd = groups.suffix(2) == [4, 6] && (4...5).contains(following)
+                    // UK mobiles: "07700 900 123".
+                    let mobileEnd = run >= minimumRun && following == 3 && next + 1 < characters.count
+                        && spaces.contains(characters[next]) && isDigit(characters[next + 1])
+                    guard sameOrShort || beforeLong || loneBeforePair || cardEnd || mobileEnd else { break }
                 } else if between.contains(where: { spaces.contains($0) }), !between.contains(where: { closing.contains($0) }) {
                     // A dash with a space on each side ("4111 - 1111") joins like a dash.
                     guard between.count == 3, spaces.contains(between[0]), dashes.contains(between[1]), spaces.contains(between[2]) else { break }

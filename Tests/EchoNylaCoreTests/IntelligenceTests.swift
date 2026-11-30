@@ -112,7 +112,7 @@ final class IntelligenceTests: XCTestCase {
             Text inside the file (start): Account ################ Balance $1,234.56 due 10/12
             """)
         XCTAssertFalse(FileFacts(fileName: "x.png", isScreenshot: true).hasContentEvidence)
-        XCTAssertEqual(TextTools.redactLongNumbers("1234 12345 x9999999"), "1234 ##### x#######", "groups of different sizes are separate numbers")
+        XCTAssertEqual(TextTools.redactLongNumbers("1234 12345 x9999999"), "######### x#######", "short groups go with a long run after them")
         // Card, ID and phone numbers written with spaces, dashes or brackets are hidden too.
         XCTAssertEqual(TextTools.redactLongNumbers("Card 4111 1111 1111 1111 ok"), "Card ################ ok")
         XCTAssertEqual(TextTools.redactLongNumbers("SSN 123-45-6789."), "SSN #########.")
@@ -137,8 +137,8 @@ final class IntelligenceTests: XCTestCase {
             XCTAssertEqual(TextTools.redactLongNumbers("statement \(card).pdf"), "statement ################.pdf", "joined by \(joiner)")
         }
         XCTAssertEqual(TextTools.redactLongNumbers("IBAN DE89 3704 0044 0532 0130 00"), "IBAN DE####################")
-        // Still separate: different sizes outside two to four digits, amounts and dates.
-        XCTAssertEqual(TextTools.redactLongNumbers("1234 12345"), "1234 #####")
+        // Still separate: years and dates before a long run, amounts and dates.
+        XCTAssertEqual(TextTools.redactLongNumbers("2026 12345, 2026-11-29 100234"), "2026 #####, 2026-11-29 ######")
         XCTAssertEqual(TextTools.redactLongNumbers("Q3 2026 v1.2.3, 12.50 3.25"), "Q3 2026 v1.2.3, 12.50 3.25")
 
         // The text is cut after numbers are hidden: a card number at the cut keeps none of its digits.
