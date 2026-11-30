@@ -844,6 +844,9 @@ final class AppModel {
         guard !files.isEmpty, let name = destinationName(for: destinationID) else { return }
         statusMessage = nil
         var moved = 0
+        // Several files are one batch: Undo Last Move and Undo All in Activity put back all of them.
+        let run: (id: UUID, title: String)? = files.count > 1 ? (UUID(), "Dropped \(files.count) files on \(name)") : nil
+        var receipts: [FileMoveReceipt] = []
         for url in files {
             handledPaths.insert(url.path)
             if pending?.url == url { pending = nil }
@@ -852,10 +855,13 @@ final class AppModel {
             // A folder is moved as asked, but never read, renamed by itself or kept as an example of a file.
             let folder = isFolder(url)
             // Not moved (the favorite folder is gone, the file couldn't be moved): nothing to learn from.
-            guard performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: !folder) != nil else { continue }
+            guard let entryID = performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: !folder,
+                                            runID: run?.id, runTitle: run?.title) else { continue }
             moved += 1
+            if let receipt = activity.first(where: { $0.id == entryID })?.receipt { receipts.append(receipt) }
             if !fromProtected, !folder { remember(fileName: url.lastPathComponent, destinationID: destinationID) }
         }
+        if receipts.count > 1 { saveLastMove(MoveBatchReceipt(moves: receipts)) }
         if moved > 1 { statusMessage = "Moved \(moved) files to \(name)." }
     }
 
@@ -1006,6 +1012,11 @@ final class AppModel {
 
     func undo(_ entryID: UUID) {
         guard let entry = activity.first(where: { $0.id == entryID }), let receipt = entry.receipt, !entry.isUndone else { return }
+        // A newer change moved this file on, or put another file where it was left: that one goes first.
+        if let blocker = ActivityEntry.undoBlocker(activity, for: entryID) {
+            userError = "Undo the newer change to \(blocker.fileName) first."
+            return
+        }
         do {
             try mover.undo(receipt)
             handledPaths.insert(receipt.originalURL.path)
@@ -1013,6 +1024,8 @@ final class AppModel {
             // Undo Last Move no longer takes it (another file may get its place).
             if lastMove?.moves.contains(receipt) == true { saveLastMove(lastMove?.removing([receipt])) }
             if entry.kind == .renamed { followNamePutBack(receipt) }
+            // A folder the change made goes once nothing is left in it.
+            if let folder = entry.createdFolder { removeFolderIfEmpty(folder) }
             statusMessage = entry.kind == .renamed ? "Name put back." : "Moved \(entry.fileName) back."
         } catch {
             userError = "Could not undo that: \(error.localizedDescription)"
@@ -1182,15 +1195,28 @@ final class AppModel {
     }
 
     func addActivity(_ entry: ActivityEntry) {
-        if let receipt = entry.receipt {
-            // The path was free just before: older changes that left a file there can't take this one.
-            if let updated = ActivityEntry.forgettingUndo(activity, at: receipt.movedURL) { activity = updated }
-            let stale = lastMove?.moves.filter { $0 != receipt && $0.movedURL.standardizedFileURL == receipt.movedURL.standardizedFileURL } ?? []
-            if !stale.isEmpty { saveLastMove(lastMove?.removing(stale)) }
-        }
+        if let receipt = entry.receipt { placed(receipt) }
         activity = ActivityEntry.adding(entry, to: activity)
         saveActivity()
         if let receipt = entry.receipt { recordHistory(receipt) }
+    }
+
+    /// A change put a file where `receipt` says, a place that was free just before: older changes
+    /// that left a file there (in Activity, Undo Last Move or Deep Reorganize) can't take this one.
+    /// Deep Reorganize's own changes keep theirs (`byReorganize`): its Undo All goes newest first.
+    private func placed(_ receipt: FileMoveReceipt, byReorganize: Bool = false) {
+        let place = receipt.movedURL.standardizedFileURL
+        if let updated = ActivityEntry.forgettingUndo(activity, at: place) {
+            activity = updated
+            saveActivity()
+        }
+        let stale = lastMove?.moves.filter { $0 != receipt && $0.movedURL.standardizedFileURL == place } ?? []
+        if !stale.isEmpty { saveLastMove(lastMove?.removing(stale)) }
+        if !byReorganize, var run = reorganizeRun, !run.isUndone, run.changes.contains(where: { $0.movedURL.standardizedFileURL == place }) {
+            run.changes.removeAll { $0.movedURL.standardizedFileURL == place }
+            reorganizeRun = run
+            saveReorganizeRun()
+        }
     }
 
     // MARK: Apple Intelligence
@@ -1714,11 +1740,21 @@ final class AppModel {
         let entries = activity.filter { $0.runID == runID && !$0.isUndone && $0.receipt != nil && $0.kind != .suggested }
         let movedTo = Set(entries.filter { $0.kind != .renamed }.compactMap { $0.receipt?.movedURL.path })
         var undone = 0
+        var skipped: [UUID] = []
         for entry in entries {
-            if entry.kind == .renamed, let path = entry.receipt?.movedURL.path, movedTo.contains(path) { continue }
+            if entry.kind == .renamed, let path = entry.receipt?.movedURL.path, movedTo.contains(path) {
+                skipped.append(entry.id)
+                continue
+            }
             guard let current = activity.first(where: { $0.id == entry.id }), !current.isUndone else { continue }
             undo(entry.id)
             if activity.first(where: { $0.id == entry.id })?.isUndone == true { undone += 1 }
+        }
+        // A rename left to its move, whose Undo failed (its old place was taken): the name still goes back.
+        for id in skipped {
+            guard let current = activity.first(where: { $0.id == id }), !current.isUndone else { continue }
+            undo(id)
+            if activity.first(where: { $0.id == id })?.isUndone == true { undone += 1 }
         }
         statusMessage = undone == 0 ? "Nothing in that batch could be undone." : "Undid \(undone) change\(undone == 1 ? "" : "s")."
     }
@@ -2073,6 +2109,9 @@ final class AppModel {
 
     private func recordReorganize(_ receipt: FileMoveReceipt, renamed: Bool, trashed: Bool = false) {
         recordHistory(receipt)
+        placed(receipt, byReorganize: true)
+        // A move in Activity (or Undo Last Move) of this file now finds it under its new name.
+        if renamed { followName(from: receipt.originalURL, to: receipt.movedURL) }
         handledPaths.insert(receipt.movedURL.path)
         appMovedPaths.insert(receipt.originalURL.path)
         let origin = reorganizeOrigins[receipt.originalURL.path] ?? receipt.originalURL.path
@@ -2334,6 +2373,10 @@ final class AppModel {
                 try mover.undo(receipt)
                 handledPaths.insert(receipt.originalURL.path)
                 historyUndone([receipt])
+                // A name put back: a move in Activity of this file finds it under that name again.
+                if receipt.originalURL.deletingLastPathComponent().path == receipt.movedURL.deletingLastPathComponent().path {
+                    followNamePutBack(receipt)
+                }
                 undone += 1
             } catch {
                 failed += 1
@@ -2553,6 +2596,9 @@ final class AppModel {
         var learned: [(String, String)] = []
         // Checked again here: a folder may have joined Never Touch (or become a project) since the list was made.
         let checker = freshProtector()
+        // One batch in Activity, so Undo All puts it all back even after Undo Last Move has moved on.
+        let runID = UUID()
+        let runTitle = "Cleaned \(cleanupFolder?.lastPathComponent ?? "a folder")"
 
         var leftProtected = 0
         // Files renamed just now, by old path, so a new-folder group still finds them.
@@ -2570,6 +2616,11 @@ final class AppModel {
                     handledPaths.insert(receipt.movedURL.path)
                     appMovedPaths.insert(source.path)
                     renamedTo[source.path] = receipt.movedURL
+                    addActivity(ActivityEntry(kind: .renamed, fileName: source.lastPathComponent,
+                                              detail: "Renamed to \(receipt.movedURL.lastPathComponent)", receipt: receipt,
+                                              filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle))
+                    // A move that brought it here now finds it under its new name.
+                    followName(from: source, to: receipt.movedURL)
                     source = receipt.movedURL
                     renamedCount += 1
                 } catch {
@@ -2583,6 +2634,11 @@ final class AppModel {
             do {
                 let receipt = try move(source, into: destination)
                 receipts.append(receipt)
+                let toFavorite = row.chosenFolder == nil ? favoriteID : nil
+                addActivity(ActivityEntry(kind: .moved, fileName: source.lastPathComponent, detail: "Moved by Clean Up",
+                                          destinationID: toFavorite,
+                                          destinationName: toFavorite.flatMap { destinationName(for: $0) } ?? destination.lastPathComponent,
+                                          receipt: receipt, filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle))
                 if let favoriteID, row.chosenFolder == nil { learned.append((source.lastPathComponent, favoriteID)) }
                 movedCount += 1
             } catch {
@@ -2610,6 +2666,11 @@ final class AppModel {
                         let receipt = try move(file, into: newFolder)
                         groupReceipts.append(receipt)
                         receipts.append(receipt)
+                        // Each move that fills a folder Clean Up made carries it, so the last one undone removes it.
+                        addActivity(ActivityEntry(kind: .moved, fileName: file.lastPathComponent, detail: "Moved by Clean Up",
+                                                  destinationName: newFolder.lastPathComponent, receipt: receipt,
+                                                  filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle,
+                                                  createdFolder: wasCreated ? newFolder : nil))
                         movedCount += 1
                     }
                     if wasCreated { if groupReceipts.isEmpty { removeFolderIfEmpty(newFolder) } else { createdFolders.append(newFolder) } }
@@ -2639,7 +2700,9 @@ final class AppModel {
     /// Clean Up's clutter goes to the Trash only after an explicit, separate confirmation. Undo Last Move brings it back.
     func moveSelectedInstallersToTrash() {
         let urls = trashRows.filter(\.isSelected).map(\.url)
-        trashItems(urls, detail: "Moved to Trash from Clean Up")
+        // Several files are one batch in Activity, so Undo All brings them all back later too.
+        let title = "Moved \(Self.count(urls.count, "file")) to Trash from \(cleanupFolder?.lastPathComponent ?? "Clean Up")"
+        trashItems(urls, detail: "Moved to Trash from Clean Up", runID: urls.count > 1 ? UUID() : nil, runTitle: urls.count > 1 ? title : nil)
         if let cleanupFolder { beginCleanup(at: cleanupFolder, askAI: false) }
         statusMessage = urls.isEmpty ? "Nothing was moved to Trash." : "Moved \(Self.count(urls.count, "file")) to Trash. Undo Last Move brings them back."
     }

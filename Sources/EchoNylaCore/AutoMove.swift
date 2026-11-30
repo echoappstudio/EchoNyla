@@ -180,11 +180,14 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
     /// Which model gave the answer behind this change, and what left the Mac. Nil for your own
     /// changes and for everything saved before Claude could answer.
     public var provenance: AnswerProvenance?
+    /// A folder this change made (Clean Up's new folder for a group). Undoing the change removes it
+    /// once nothing is left in it. Nil for most changes and for everything saved before 3.7.1.
+    public var createdFolder: URL?
 
     public init(id: UUID = UUID(), date: Date = Date(), kind: Kind, fileName: String, detail: String, destinationID: String? = nil,
                 destinationName: String? = nil, receipt: FileMoveReceipt? = nil, filePath: String, proposedName: String? = nil,
                 summary: String? = nil, isUndone: Bool = false, runID: UUID? = nil, runTitle: String? = nil,
-                provenance: AnswerProvenance? = nil) {
+                provenance: AnswerProvenance? = nil, createdFolder: URL? = nil) {
         self.id = id
         self.date = date
         self.kind = kind
@@ -200,6 +203,7 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         self.runID = runID
         self.runTitle = runTitle
         self.provenance = provenance
+        self.createdFolder = createdFolder
     }
 
     /// The list after a file that was moved (and not put back) got another name where it is now
@@ -222,6 +226,8 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
     /// The list once a change put a file at `path`, which was free just before: an older change
     /// that left its file there (since moved on, renamed or put in the Trash elsewhere) can no
     /// longer be undone, and its Undo would take this other file. Those changes lose their Undo.
+    /// An entry keeps its Undo when a newer change in the list (not undone) moved its file on from
+    /// there: undoing newest first brings the file back to that place before this one goes.
     /// Nil when no entry points there.
     public static func forgettingUndo(_ list: [ActivityEntry], at path: URL) -> [ActivityEntry]? {
         let target = path.standardizedFileURL.path
@@ -229,10 +235,35 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         var changed = false
         for index in result.indices where !result[index].isUndone {
             guard let receipt = result[index].receipt, receipt.movedURL.standardizedFileURL.path == target else { continue }
+            let movedOn = list[..<index].contains {
+                !$0.isUndone && $0.receipt?.originalURL.standardizedFileURL.path == target
+            }
+            if movedOn { continue }
             result[index].receipt = nil
             changed = true
         }
         return changed ? result : nil
+    }
+
+    /// A newer change (not undone) that must be undone before `entryID` can be: one that moved the
+    /// file on from where this change left it, or one that put another file there. The rename that
+    /// followed a move (the move's Undo already takes the file from its new name) doesn't count.
+    /// Nil when nothing stands in the way.
+    public static func undoBlocker(_ list: [ActivityEntry], for entryID: UUID) -> ActivityEntry? {
+        guard let index = list.firstIndex(where: { $0.id == entryID }), let receipt = list[index].receipt else { return nil }
+        let entry = list[index]
+        let place = receipt.movedURL.standardizedFileURL.path
+        for newerIndex in list[..<index].indices.reversed() {
+            let newer = list[newerIndex]
+            guard !newer.isUndone, newer.kind != .suggested, let other = newer.receipt else { continue }
+            if other.originalURL.standardizedFileURL.path == place { return newer }
+            guard other.movedURL.standardizedFileURL.path == place else { continue }
+            // The rename that followed this move: no change in between moved a file away from here.
+            let followed = entry.kind != .renamed && newer.kind == .renamed
+                && !list[(newerIndex + 1)..<index].contains { $0.receipt?.originalURL.standardizedFileURL.path == place }
+            if !followed { return newer }
+        }
+        return nil
     }
 
     /// Newest first, about `limit` entries; a new suggestion replaces an older one for the same file.

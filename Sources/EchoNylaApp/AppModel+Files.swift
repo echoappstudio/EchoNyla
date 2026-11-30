@@ -402,7 +402,7 @@ extension AppModel {
 
     /// Moves files and folders to the Trash, as one batch: Undo (or ⌘Z) brings them back. Only the
     /// Trash empties itself, and only when you empty it.
-    func trashItems(_ urls: [URL], detail: String = "Moved to Trash") {
+    func trashItems(_ urls: [URL], detail: String = "Moved to Trash", runID: UUID? = nil, runTitle: String? = nil) {
         var receipts: [FileMoveReceipt] = []
         for url in urls where fileManager.fileExists(atPath: url.path) {
             do {
@@ -412,7 +412,7 @@ extension AppModel {
                 let receipt = FileMoveReceipt(originalURL: url, movedURL: (result as URL?) ?? url)
                 receipts.append(receipt)
                 addActivity(ActivityEntry(kind: .moved, fileName: url.lastPathComponent, detail: detail, destinationName: "Trash",
-                                          receipt: receipt, filePath: receipt.movedURL.path))
+                                          receipt: receipt, filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle))
                 if previewURL?.standardizedFileURL == url.standardizedFileURL { previewURL = nil }
             } catch {
                 userError = "Could not move \(url.lastPathComponent) to Trash: \(error.localizedDescription)"
