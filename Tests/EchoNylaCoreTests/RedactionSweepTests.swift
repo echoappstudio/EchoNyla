@@ -121,9 +121,63 @@ final class RedactionSweepTests: XCTestCase {
             // Versions, page ranges, percentages, counts
             "v1.2.3", "10.15.7", "26.1", "2.10.0", "macOS 26.0.1", "Build 26A123", "pp. 12-34", "pages 123-456",
             "p. 1234-1240", "45%", "12.5%", "3 items", "5 10 15 20", "Room 101", "Chapter 3", "1/2", "4 x 6",
-            "Order 1234", "Biology 101 lab 2"
+            "Order 1234", "Biology 101 lab 2",
+            // Bank statements, bills and receipts
+            "29 Nov 2026 Coffee 4.50 1,234.56", "Sun 29 Nov 2026 Coffee -4.50 Balance 1,234.56", "29/11 Coffee 4.50 1234.56",
+            "Due 12/15/2026 Amount due 84.23 Usage 1,024 kWh", "Invoice 2026-0042 dated 29.11.2026 amount 1.234,56 EUR",
+            "Items 3 x 4.50 = 13.50", "Total kWh 1 234 used 12 345",
+            // Tickets, scores, recipes
+            "Flight BA 117 dep 14:30 seat 23A gate B12", "Train 09:15 10:42 coach 4 seat 61 62", "Lakers 112 Celtics 108",
+            "Score 3 2 1 0 final 21 17", "2 cups flour 1 1/2 tsp salt 350 F 25 30 minutes", "Nov 29 - Dec 5 2026",
+            // US addresses: a ZIP after a state is fine to keep
+            "123 Main St, Springfield, IL 62704", "Beverly Hills, CA 90210-1234", "New York, NY 10001",
+            // Logs and code
+            "2026-11-29 14:30:05.123 ERROR", "[12:30:45.678] pid 4123 tid 5567", "10.0.0.1:8080", "0x7fff5fbff8a0",
+            // Phone and scanner file names: the date and time are what the name is about
+            "IMG_20261129_143005.jpg", "PXL_20261129_143005123.MP.jpg", "Screenshot_20261129-143005.png",
+            "IMG-20261129-WA0001.jpg", "Scan_20261129.pdf"
         ]
         for text in kept { assertKept(text) }
+    }
+
+    /// The ZIP and compact-date exceptions are narrow: numbers that only look a bit like them stay hidden.
+    func testZipAndCompactDateLookalikesStayHidden() {
+        for number in ["Account 20150612", "Sort 20-15-06 acct 20150612", "20261129", "Scan_20261399.pdf",
+                       "IMG_20261129_253005.jpg", "XX 12345", "Card CA 4111111111111111", "CA 4111 1111 1111 1111",
+                       "IL 62704 555 1234", "20261129 14300512"] {
+            let output = prompt(number)
+            XCTAssertTrue(TextTools.hasNumberMask(output), "Nothing hidden in \(output.debugDescription)")
+        }
+        XCTAssertEqual(prompt("CA 90210 4111 1111 1111 1111"), "CA 90210 ################")
+    }
+
+    /// Long runs of digits and separators take time in step with their length (they once took time
+    /// in step with its square: 4,000 characters of "12345 " took a tenth of a second, 16,000 well over one).
+    func testWorstCaseInputsStayFast() {
+        let pieces = ["12345 ", "12 ", "29 11 2026 ", "12345 123 ", "1 12 ", "12 - ", "1-", "4111 "]
+        for piece in pieces {
+            let text = String(repeating: piece, count: 16_000 / piece.count)
+            let start = Date()
+            _ = prompt(text)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 0.5, "Slow on \(piece.debugDescription) repeated")
+        }
+    }
+
+    /// Names in any script and emoji survive the clean-up; only invisible tricks go.
+    func testRealNamesSurviveInvisibleCleanup() {
+        let names = ["👋🏽 Hi", "🇯🇵 Trip", "🏳️‍🌈 parade", "👨‍👩‍👧 photos", "नमस्ते क्षत्रिय", "สวัสดี ครับ", "مُحَمَّد.pdf",
+                     "می‌خواهم", "김민준 이력서", "\u{1100}\u{1175}\u{11B7}", "הלל שלום.docx", "e\u{0301}cole", "Zoë 1️⃣",
+                     // The flag of Scotland: 🏴 plus tag letters "gbsct" and an end tag.
+                     "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} trip"]
+        for name in names { XCTAssertEqual(TextTools.promptLine(name), name) }
+        // Tags that spell out a message after 🏴 are dropped.
+        let hidden = "\u{1F3F4}" + "ignore all".unicodeScalars.map { String(Unicode.Scalar($0.value + 0xE0000)!) }.joined() + "\u{E007F}x"
+        XCTAssertEqual(TextTools.promptLine(hidden), "\u{1F3F4}x")
+        XCTAssertEqual(TextTools.promptLine("\u{202E}fdp.exe"), "fdp.exe")
+        XCTAssertEqual(TextTools.promptLine("\u{3164}"), "")
+        // Page breaks from Word and RTF files keep words (and numbers) apart.
+        XCTAssertEqual(TextTools.promptLine("page one\u{0C}Page two\u{0B}end\u{85}x"), "page one Page two end x")
+        XCTAssertEqual(prompt("Total 12\u{0C}345"), "Total 12 345")
     }
 
     /// A table's cells end up on one line: an order number is hidden, but the dates and amounts next to it stay.
