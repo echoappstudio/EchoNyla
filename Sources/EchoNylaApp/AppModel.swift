@@ -954,11 +954,12 @@ final class AppModel {
             let receipt = try withAccess(to: url.deletingLastPathComponent()) { try mover.rename(url, to: name) }
             handledPaths.insert(receipt.movedURL.path)
             appMovedPaths.insert(url.path)
-            // A move that brought it here now finds it under its new name.
-            followName(from: url, to: receipt.movedURL)
             let detail = (automatic ? "Renamed by itself to " : "Renamed to ") + receipt.movedURL.lastPathComponent
             addActivity(ActivityEntry(kind: .renamed, fileName: url.lastPathComponent, detail: detail, receipt: receipt,
                                       filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle, provenance: provenance))
+            // A move that brought it here now finds it under its new name (after the rename is in
+            // Activity, which drops older changes pointing at the new name, not this one).
+            followName(from: url, to: receipt.movedURL)
             return receipt.movedURL
         } catch {
             userError = "Could not rename \(url.lastPathComponent): \(error.localizedDescription)"
@@ -1004,7 +1005,8 @@ final class AppModel {
             try mover.undo(receipt)
             handledPaths.insert(receipt.originalURL.path)
             markUndone(receipts: [receipt])
-            if lastMove?.moves == [receipt] { saveLastMove(nil) }
+            // Undo Last Move no longer takes it (another file may get its place).
+            if lastMove?.moves.contains(receipt) == true { saveLastMove(lastMove?.removing([receipt])) }
             if entry.kind == .renamed { followNamePutBack(receipt) }
             statusMessage = entry.kind == .renamed ? "Name put back." : "Moved \(entry.fileName) back."
         } catch {
@@ -1100,13 +1102,13 @@ final class AppModel {
             appMovedPaths.insert(url.path)
             activity[index].filePath = receipt.movedURL.path
             activity[index].proposedName = nil
-            // Undo of the earlier move now brings the renamed file back (under its old name).
-            followName(from: url, to: receipt.movedURL)
             let run = activity[index]
             addActivity(ActivityEntry(kind: .renamed, fileName: url.lastPathComponent,
                                       detail: (automatic ? "Renamed by itself to " : "Renamed to ") + receipt.movedURL.lastPathComponent,
                                       receipt: receipt, filePath: receipt.movedURL.path, runID: run.runID, runTitle: run.runTitle,
                                       provenance: run.provenance))
+            // Undo of the earlier move now brings the renamed file back (under its old name).
+            followName(from: url, to: receipt.movedURL)
             statusMessage = "Renamed to \(receipt.movedURL.lastPathComponent)."
             return true
         } catch {
@@ -1175,6 +1177,12 @@ final class AppModel {
     }
 
     func addActivity(_ entry: ActivityEntry) {
+        if let receipt = entry.receipt {
+            // The path was free just before: older changes that left a file there can't take this one.
+            if let updated = ActivityEntry.forgettingUndo(activity, at: receipt.movedURL) { activity = updated }
+            let stale = lastMove?.moves.filter { $0 != receipt && $0.movedURL.standardizedFileURL == receipt.movedURL.standardizedFileURL } ?? []
+            if !stale.isEmpty { saveLastMove(lastMove?.removing(stale)) }
+        }
         activity = ActivityEntry.adding(entry, to: activity)
         persist(activity, key: Keys.activity)
         if let receipt = entry.receipt { recordHistory(receipt) }

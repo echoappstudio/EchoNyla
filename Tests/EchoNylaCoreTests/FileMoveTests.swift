@@ -195,6 +195,48 @@ final class FileMoveTests: XCTestCase {
         XCTAssertNil(ActivityEntry.followingName(entries, from: renamed, to: moved))
     }
 
+    /// A file that left the place an older change put it, and another file landing there since:
+    /// the older change loses its Undo, so it can't take the new file. Undone changes stay as they are.
+    func testANewFileAtAnOldPlaceTakesAwayTheStaleUndo() throws {
+        let box = try makeSandbox()
+        let place = box.destination.appendingPathComponent("invoice.pdf")
+        let old = FileMoveReceipt(originalURL: box.source.appendingPathComponent("invoice.pdf"), movedURL: place)
+        let undone = FileMoveReceipt(originalURL: box.root.appendingPathComponent("invoice.pdf"), movedURL: place)
+        let other = FileMoveReceipt(originalURL: box.source.appendingPathComponent("b.pdf"), movedURL: box.destination.appendingPathComponent("b.pdf"))
+        let entries = [
+            ActivityEntry(kind: .autoMoved, fileName: "invoice.pdf", detail: "", receipt: old, filePath: place.path),
+            ActivityEntry(kind: .moved, fileName: "invoice.pdf", detail: "", receipt: undone, filePath: place.path, isUndone: true),
+            ActivityEntry(kind: .moved, fileName: "b.pdf", detail: "", receipt: other, filePath: other.movedURL.path),
+        ]
+        let updated = try XCTUnwrap(ActivityEntry.forgettingUndo(entries, at: place))
+        XCTAssertNil(updated[0].receipt)
+        XCTAssertEqual(updated[1], entries[1])
+        XCTAssertEqual(updated[2], entries[2])
+        XCTAssertNil(ActivityEntry.forgettingUndo(entries, at: box.destination.appendingPathComponent("c.pdf")))
+    }
+
+    /// A move undone on its own leaves Undo Last Move, so a file that gets its place later stays put.
+    func testABatchWithoutAnUndoneMoveLeavesTheNewFileAtItsPlace() throws {
+        let box = try makeSandbox()
+        let first = box.source.appendingPathComponent("a.pdf")
+        let second = box.source.appendingPathComponent("b.pdf")
+        try Data("a".utf8).write(to: first)
+        try Data("b".utf8).write(to: second)
+        let mover = FileMoveService()
+        let moveA = try mover.move(first, to: box.destination)
+        let moveB = try mover.move(second, to: box.destination)
+        let batch = MoveBatchReceipt(moves: [moveA, moveB])
+        try mover.undo(moveA)
+        // Another a.pdf arrives where the first one was.
+        try Data("new".utf8).write(to: moveA.movedURL)
+        let rest = try XCTUnwrap(batch.removing([moveA]))
+        XCTAssertEqual(rest.moves, [moveB])
+        try mover.undo(rest)
+        XCTAssertEqual(try Data(contentsOf: moveA.movedURL), Data("new".utf8), "the new file stays")
+        XCTAssertEqual(try Data(contentsOf: second), Data("b".utf8))
+        XCTAssertNil(MoveBatchReceipt(moves: [moveA]).removing([moveA]))
+    }
+
     func testPartialDownloadsAreRecognised() {
         for name in ["report.pdf.crdownload", "movie.mp4.part", "Song.m4a.download", "a.OPDOWNLOAD", "x.partial"] {
             XCTAssertTrue(AutoMovePolicy.isPartialDownload(fileName: name), name)

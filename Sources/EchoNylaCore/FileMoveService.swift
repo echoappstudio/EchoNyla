@@ -35,6 +35,14 @@ extension MoveBatchReceipt {
         }
         return changed ? MoveBatchReceipt(moves: updated, createdFolders: createdFolders) : nil
     }
+
+    /// The batch without the moves in `gone` (undone on their own, or no longer pointing at their
+    /// file), so Undo Last Move can't take another file that has its old place since. Nil when
+    /// nothing is left to undo.
+    public func removing(_ gone: [FileMoveReceipt]) -> MoveBatchReceipt? {
+        let rest = moves.filter { !gone.contains($0) }
+        return rest.isEmpty ? nil : MoveBatchReceipt(moves: rest, createdFolders: createdFolders)
+    }
 }
 
 public enum FileMoveError: Error, Equatable {

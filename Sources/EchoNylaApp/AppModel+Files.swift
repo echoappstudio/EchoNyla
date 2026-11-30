@@ -307,7 +307,7 @@ extension AppModel {
             try withAccess(to: receipt.movedURL.deletingLastPathComponent()) { try mover.undo(receipt) }
             handledPaths.insert(receipt.originalURL.path)
             markUndone(receipts: [receipt])
-            if lastMove?.moves.contains(receipt) == true { saveLastMove(nil) }
+            if lastMove?.moves.contains(receipt) == true { saveLastMove(lastMove?.removing([receipt])) }
             // A name put back: a move of this file now finds it under that name again.
             if receipt.originalURL.deletingLastPathComponent().path == receipt.movedURL.deletingLastPathComponent().path {
                 followNamePutBack(receipt)

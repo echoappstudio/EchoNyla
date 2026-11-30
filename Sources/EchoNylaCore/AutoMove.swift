@@ -219,6 +219,22 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         return changed ? result : nil
     }
 
+    /// The list once a change put a file at `path`, which was free just before: an older change
+    /// that left its file there (since moved on, renamed or put in the Trash elsewhere) can no
+    /// longer be undone, and its Undo would take this other file. Those changes lose their Undo.
+    /// Nil when no entry points there.
+    public static func forgettingUndo(_ list: [ActivityEntry], at path: URL) -> [ActivityEntry]? {
+        let target = path.standardizedFileURL.path
+        var result = list
+        var changed = false
+        for index in result.indices where !result[index].isUndone {
+            guard let receipt = result[index].receipt, receipt.movedURL.standardizedFileURL.path == target else { continue }
+            result[index].receipt = nil
+            changed = true
+        }
+        return changed ? result : nil
+    }
+
     /// Newest first, at most `limit` entries; a new suggestion replaces an older one for the same file.
     public static func adding(_ entry: ActivityEntry, to list: [ActivityEntry], limit: Int = 200) -> [ActivityEntry] {
         var result = list.filter { !(entry.kind == .suggested && $0.kind == .suggested && $0.filePath == entry.filePath) }

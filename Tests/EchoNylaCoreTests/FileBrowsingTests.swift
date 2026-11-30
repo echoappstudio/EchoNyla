@@ -219,4 +219,19 @@ final class FileBrowsingTests: XCTestCase {
         XCTAssertTrue(history.trail(for: "/Users/me/Work/Whiteboard Q4 budget.jpg").isEmpty)
         XCTAssertEqual(history.trail(for: "/Users/me/Downloads/Whiteboard Q4 budget.jpg").map(\.kind), [.renamed])
     }
+
+    /// Undo of a move that followed a later rename brings the file straight back: both steps are undone.
+    func testUndoingAMoveThatFollowedARenameUndoesBothSteps() {
+        var history = FileHistory()
+        history.record(from: "/Users/me/Downloads/scan.pdf", to: "/Users/me/Bills/scan.pdf")
+        history.record(from: "/Users/me/Bills/scan.pdf", to: "/Users/me/Bills/Electric bill.pdf")
+        history.record(from: "/Users/me/Desktop/x.pdf", to: "/Users/me/Bills/x.pdf")
+        history.markUndone(from: "/Users/me/Downloads/scan.pdf", to: "/Users/me/Bills/Electric bill.pdf")
+        XCTAssertTrue(history.trail(for: "/Users/me/Bills/Electric bill.pdf").isEmpty)
+        XCTAssertTrue(history.trail(for: "/Users/me/Bills/scan.pdf").isEmpty)
+        XCTAssertEqual(history.trail(for: "/Users/me/Bills/x.pdf").count, 1)
+        // Nothing leads back to that start: nothing is marked.
+        history.markUndone(from: "/Users/me/Elsewhere/x.pdf", to: "/Users/me/Bills/x.pdf")
+        XCTAssertEqual(history.trail(for: "/Users/me/Bills/x.pdf").count, 1)
+    }
 }
