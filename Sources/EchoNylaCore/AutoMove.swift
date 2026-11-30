@@ -275,6 +275,55 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         return nil
     }
 
+    /// The renames that go back with these undone moves: renames made after a move, where the move
+    /// left the file (the move followed them, so its Undo already took the file from the newest
+    /// name). Only renames newer than their move count: an older rename that once left another
+    /// file at the same place (and still waits for its own Undo) is not one of them.
+    public static func renamesFollowing(_ list: [ActivityEntry], undone receipts: [FileMoveReceipt]) -> Set<UUID> {
+        var ids = Set<UUID>()
+        for (moveIndex, move) in list.enumerated() {
+            guard move.kind != .renamed, move.kind != .suggested, let receipt = move.receipt, receipts.contains(receipt) else { continue }
+            var place = receipt.movedURL.standardizedFileURL.path
+            var lower = 0
+            // Moved, renamed, renamed again: each rename leads to the one before it.
+            while let found = list[lower..<moveIndex].firstIndex(where: {
+                $0.kind == .renamed && !$0.isUndone && $0.receipt?.movedURL.standardizedFileURL.path == place
+            }) {
+                // A change in between that took a file away from there: that rename is of another file.
+                guard !list[(found + 1)..<moveIndex].contains(where: { $0.receipt?.originalURL.standardizedFileURL.path == place }),
+                      let rename = list[found].receipt else { break }
+                ids.insert(list[found].id)
+                place = rename.originalURL.standardizedFileURL.path
+                lower = found + 1
+            }
+        }
+        return ids
+    }
+
+    /// True when an Undo still to come (a change not undone) puts a file back inside `folder`: a
+    /// folder EchoNyla made stays, even empty, until then (a watched folder moved a file on from it).
+    public static func undoNeeds(_ list: [ActivityEntry], folder: URL) -> Bool {
+        let path = folder.standardizedFileURL.path
+        return list.contains { entry in
+            guard !entry.isUndone, entry.kind != .suggested, let receipt = entry.receipt else { return false }
+            let parent = receipt.originalURL.deletingLastPathComponent().standardizedFileURL.path
+            return parent == path || parent.hasPrefix(path + "/")
+        }
+    }
+
+    /// The saved Activity list, read entry by entry: one entry this version can't read (saved by a
+    /// newer version, or damaged) doesn't lose the rest. `complete` is false when one was left out.
+    /// Nil when the data isn't a list at all.
+    public static func decodeList(from data: Data) -> (entries: [ActivityEntry], complete: Bool)? {
+        struct Lenient: Decodable {
+            let entry: ActivityEntry?
+            init(from decoder: Decoder) throws { entry = try? ActivityEntry(from: decoder) }
+        }
+        guard let list = try? JSONDecoder().decode([Lenient].self, from: data) else { return nil }
+        let entries = list.compactMap(\.entry)
+        return (entries, entries.count == list.count)
+    }
+
     /// Newest first, about `limit` entries; a new suggestion replaces an older one for the same file.
     /// A batch is never cut in two: while any of its changes is among the newest `limit`, all of them
     /// stay, however many, so Undo All puts back the whole batch. A batch goes only once all of it is older.

@@ -999,9 +999,11 @@ final class AppModel {
     func undoLastMove() {
         guard let receipt = lastMove else { return }
         // Every file that can go back goes back; one that can't (moved or replaced since) doesn't stop the rest.
-        let result = mover.undoAll(receipt)
+        let result = mover.undoAll(MoveBatchReceipt(moves: receipt.moves))
         for move in result.undone { handledPaths.insert(move.originalURL.path) }
         markUndone(receipts: result.undone)
+        // The folders the batch made go once empty, unless a newer change took a file on from one.
+        for folder in receipt.createdFolders.reversed() { removeMadeFolder(folder) }
         saveLastMove(nil)
         if result.failed.isEmpty {
             statusMessage = "Move undone."
@@ -1019,16 +1021,20 @@ final class AppModel {
             userError = "Undo the newer change to \(blocker.fileName) first."
             return
         }
+        // Put back by hand already (moved back in Finder, Put Back from the Trash): nothing is moved,
+        // but the change counts as undone, so the changes before it (a Clean Up rename) can go back too.
+        let byHand = mover.looksPutBack(receipt)
         do {
-            try mover.undo(receipt)
+            if !byHand { try mover.undo(receipt) }
             handledPaths.insert(receipt.originalURL.path)
             markUndone(receipts: [receipt])
             // Undo Last Move no longer takes it (another file may get its place).
             if lastMove?.moves.contains(receipt) == true { saveLastMove(lastMove?.removing([receipt])) }
             if entry.kind == .renamed { followNamePutBack(receipt) }
             // A folder the change made goes once nothing is left in it.
-            if let folder = entry.createdFolder { removeFolderIfEmpty(folder) }
-            statusMessage = entry.kind == .renamed ? "Name put back." : "Moved \(entry.fileName) back."
+            if let folder = entry.createdFolder { removeMadeFolder(folder) }
+            statusMessage = byHand ? "\(entry.fileName) was already back."
+                : entry.kind == .renamed ? "Name put back." : "Moved \(entry.fileName) back."
         } catch {
             userError = "Could not undo that: \(error.localizedDescription)"
         }
@@ -1053,12 +1059,12 @@ final class AppModel {
 
     func markUndone(receipts: [FileMoveReceipt]) {
         historyUndone(receipts)
-        let movedPaths = Set(receipts.map { $0.movedURL.path })
+        // A rename made after the move is undone together with the move (not an older rename that
+        // once left another file at the same place: that one keeps its Undo).
+        let renamedAfterMove = ActivityEntry.renamesFollowing(activity, undone: receipts)
         for index in activity.indices {
             guard let receipt = activity[index].receipt else { continue }
-            // A rename made after the move is undone together with the move.
-            let renamedAfterMove = activity[index].kind == .renamed && movedPaths.contains(receipt.movedURL.path)
-            if receipts.contains(receipt) || renamedAfterMove {
+            if receipts.contains(receipt) || renamedAfterMove.contains(activity[index].id) {
                 if !activity[index].isUndone { learnFromUndo(activity[index], receipt: receipt) }
                 activity[index].isUndone = true
             }
@@ -3227,6 +3233,13 @@ final class AppModel {
         mover.removeFolderIfEmpty(url)
     }
 
+    /// A folder EchoNyla made goes once nothing is left in it, unless an Undo still to come puts a
+    /// file back in it (a watched folder moved one on from there): that Undo would fail without it.
+    private func removeMadeFolder(_ url: URL) {
+        guard !ActivityEntry.undoNeeds(activity, folder: url) else { return }
+        removeFolderIfEmpty(url)
+    }
+
     func withAccess<T>(to url: URL, _ work: () throws -> T) rethrows -> T {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -3347,8 +3360,17 @@ final class AppModel {
 
     /// The saved Activity: from its file, or (the first launch after updating) from the settings.
     private static func loadActivity(defaults: UserDefaults) -> [ActivityEntry] {
-        if let data = try? Data(contentsOf: activityFileURL), let list = try? JSONDecoder().decode([ActivityEntry].self, from: data) {
-            return list
+        let url = activityFileURL
+        if let data = try? Data(contentsOf: url) {
+            let read = ActivityEntry.decodeList(from: data)
+            // Not all of it could be read (damaged, or saved by a newer version): a copy is kept, as
+            // the next save writes only what was read.
+            if read?.complete != true {
+                let copy = url.deletingLastPathComponent().appendingPathComponent("activity-unreadable.json")
+                try? FileManager.default.removeItem(at: copy)
+                try? FileManager.default.copyItem(at: url, to: copy)
+            }
+            if let read { return read.entries }
         }
         return decode([ActivityEntry].self, key: Keys.activity, defaults: defaults) ?? []
     }

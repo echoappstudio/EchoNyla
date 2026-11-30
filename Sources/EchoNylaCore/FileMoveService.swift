@@ -149,6 +149,13 @@ public struct FileMoveService {
         try fileManager.moveItem(at: receipt.movedURL, to: receipt.originalURL)
     }
 
+    /// True when the change already looks put back by hand: nothing is left where it put the file,
+    /// and something is at the old place again (moved back in Finder, or Put Back from the Trash).
+    public func looksPutBack(_ receipt: FileMoveReceipt) -> Bool {
+        receipt.movedURL.standardizedFileURL != receipt.originalURL.standardizedFileURL
+            && !fileManager.fileExists(atPath: receipt.movedURL.path) && fileManager.fileExists(atPath: receipt.originalURL.path)
+    }
+
     public func undo(_ receipt: MoveBatchReceipt) throws {
         let result = undoAll(receipt)
         if let error = result.firstError { throw error }
