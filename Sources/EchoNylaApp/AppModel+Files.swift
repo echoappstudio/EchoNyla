@@ -204,23 +204,30 @@ extension AppModel {
     private func saveInsights() {
         let snapshot = insights
         insightsUnsaved = 0
-        Task.detached(priority: .utility) { snapshot.save() }
+        Self.filesSaveQueue.async { snapshot.save() }
     }
 
+    /// One queue for the insight and history saves, so they land in the order they were made: an
+    /// older snapshot still being written never ends up on disk after a newer one (the quit save too).
+    static let filesSaveQueue = DispatchQueue(label: "com.echoapps.echonyla.files-state", qos: .utility)
+
     /// Quitting: what was learned about files and their history since the last save is written now.
-    /// The saves that wait a few seconds would never run.
+    /// The saves that wait a few seconds would never run. Saves already on their way finish first.
     func writeFilesStateNow() {
         if insightsUnsaved > 0 {
             insightsSaveTask?.cancel()
             insightsSaveTask = nil
             insightsUnsaved = 0
-            insights.save()
+            let snapshot = insights
+            Self.filesSaveQueue.async { snapshot.save() }
         }
         if let waiting = historySaveTask {
             waiting.cancel()
             historySaveTask = nil
-            history.save()
+            let snapshot = history
+            Self.filesSaveQueue.async { snapshot.save() }
         }
+        Self.filesSaveQueue.sync {}
     }
 
     /// Where a file belongs, for its row and hover card: what Apple Intelligence said, or else what
@@ -313,7 +320,7 @@ extension AppModel {
             guard !Task.isCancelled else { return }
             historySaveTask = nil
             let snapshot = history
-            Task.detached(priority: .utility) { snapshot.save() }
+            Self.filesSaveQueue.async { snapshot.save() }
         }
     }
 
