@@ -1,0 +1,245 @@
+import XCTest
+@testable import EchoNylaCore
+
+final class NeverTouchTests: XCTestCase {
+    private var root: URL!
+    private var home: URL!
+    private let fileManager = FileManager.default
+
+    override func setUpWithError() throws {
+        root = fileManager.temporaryDirectory.appendingPathComponent("NeverTouchTests-\(UUID().uuidString)", isDirectory: true)
+        home = root.appendingPathComponent("home", isDirectory: true)
+        for name in ["Desktop", "Documents", "Downloads", "Pictures"] {
+            try fileManager.createDirectory(at: home.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+    }
+
+    override func tearDownWithError() throws {
+        try? fileManager.removeItem(at: root)
+    }
+
+    @discardableResult
+    private func folder(_ relative: String) throws -> URL {
+        let url = home.appendingPathComponent(relative, isDirectory: true)
+        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @discardableResult
+    private func file(_ relative: String) throws -> URL {
+        let url = home.appendingPathComponent(relative)
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: url)
+        return url
+    }
+
+    private func checker(_ settings: NeverTouchSettings = NeverTouchSettings()) -> NeverTouch {
+        NeverTouch(settings: settings, home: home.path)
+    }
+
+    private func path(_ relative: String) -> String {
+        NeverTouch.normalized(home.appendingPathComponent(relative).path)
+    }
+
+    func testListedFolderProtectsEverythingInsideAtAnyDepth() throws {
+        let keep = try folder("Documents/Taxes")
+        let deep = try file("Documents/Taxes/2025/April/w2.pdf")
+        let outside = try file("Documents/Taxes-old/w2.pdf")
+        let never = checker(NeverTouchSettings(folders: [keep.path]))
+        XCTAssertEqual(never.protection(for: deep), .listed(folder: path("Documents/Taxes")))
+        XCTAssertEqual(never.protection(for: keep, isFolder: true), .listed(folder: path("Documents/Taxes")))
+        XCTAssertNil(never.protection(for: outside))
+        XCTAssertNil(never.protection(for: try file("Documents/loose.pdf")))
+    }
+
+    func testEachMarkerProtectsItsFolder() throws {
+        for (index, marker) in NeverTouch.markerNames.enumerated() {
+            let project = "Documents/Project\(index)"
+            if marker == ".git" || marker == ".obsidian" {
+                try folder(project + "/" + marker)
+            } else {
+                try file(project + "/" + marker)
+            }
+            let inner = try file(project + "/Sources/deep/notes.txt")
+            XCTAssertEqual(checker().protection(for: inner), .automatic(folder: path(project), marker: marker), marker)
+        }
+    }
+
+    func testGitAsAFileProtects() throws {
+        // Worktrees and submodules have a .git file, not a folder.
+        try file("Documents/Worktree/.git")
+        let inner = try file("Documents/Worktree/README.md")
+        XCTAssertEqual(checker().protection(for: inner), .automatic(folder: path("Documents/Worktree"), marker: ".git"))
+    }
+
+    func testXcodeProjectAndWorkspaceProtect() throws {
+        try folder("Documents/App/App.xcodeproj")
+        try folder("Documents/Other/Other.xcworkspace")
+        let never = checker()
+        XCTAssertEqual(never.protection(for: try file("Documents/App/Sources/main.swift")),
+                       .automatic(folder: path("Documents/App"), marker: ".xcodeproj"))
+        XCTAssertEqual(never.protection(for: try file("Documents/Other/icon.png")),
+                       .automatic(folder: path("Documents/Other"), marker: ".xcworkspace"))
+        // The project bundle itself is inside the protected folder.
+        XCTAssertNotNil(never.protection(for: home.appendingPathComponent("Documents/App/App.xcodeproj"), isFolder: true))
+        XCTAssertEqual(never.protection(for: home.appendingPathComponent("Documents/App"), isFolder: true)?.label, "has .xcodeproj")
+    }
+
+    func testStandardFoldersAreNeverProtectedAutomatically() throws {
+        // A downloaded package.json or CLAUDE.md sitting loose in Downloads, Desktop or home.
+        try file("Downloads/package.json")
+        try file("Desktop/CLAUDE.md")
+        try file("AGENTS.md")
+        let never = checker()
+        XCTAssertNil(never.protection(for: try file("Downloads/invoice.pdf")))
+        XCTAssertNil(never.protection(for: try file("Desktop/photo.png")))
+        XCTAssertNil(never.protection(for: try file("Documents/letter.pdf")))
+        XCTAssertNil(never.protection(for: try file("notes.txt")))
+        XCTAssertNil(never.protection(for: home.appendingPathComponent("Downloads"), isFolder: true))
+        // A project inside Downloads still is.
+        try file("Downloads/some-project/package.json")
+        XCTAssertEqual(never.protection(for: try file("Downloads/some-project/index.js")),
+                       .automatic(folder: path("Downloads/some-project"), marker: "package.json"))
+    }
+
+    func testAllowAnywayTurnsOffOnlyThatFolder() throws {
+        try file("Documents/Notes/CLAUDE.md")
+        try folder("Documents/Notes/Repo/.git")
+        let loose = try file("Documents/Notes/todo.md")
+        let inRepo = try file("Documents/Notes/Repo/file.swift")
+        var settings = NeverTouchSettings()
+        settings.setAllowed(home.appendingPathComponent("Documents/Notes").path, true)
+        let never = checker(settings)
+        XCTAssertNil(never.protection(for: loose))
+        // A real project inside it is still protected.
+        XCTAssertEqual(never.protection(for: inRepo), .automatic(folder: path("Documents/Notes/Repo"), marker: ".git"))
+        // Your own list wins over Allow anyway.
+        settings.add(home.appendingPathComponent("Documents/Notes").path)
+        XCTAssertEqual(checker(settings).protection(for: loose), .listed(folder: path("Documents/Notes")))
+        // Protect again.
+        settings.remove(home.appendingPathComponent("Documents/Notes").path)
+        settings.setAllowed(home.appendingPathComponent("Documents/Notes/").path, false)
+        XCTAssertEqual(checker(settings).protection(for: loose)?.folder, path("Documents/Notes"))
+    }
+
+    func testMigrationMergesTheOldListOnceAndKeepsIt() throws {
+        let suite = "NeverTouchTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let old = try JSONSerialization.data(withJSONObject: [
+            ["path": "/Users/someone/Documents/Keep", "bookmarkData": ""],
+            ["path": "/Users/someone/Documents/Keep/", "bookmarkData": ""]
+        ])
+        defaults.set(old, forKey: NeverTouchSettings.legacyReorganizeKey)
+        var settings = NeverTouchSettings.load(from: defaults)
+        XCTAssertEqual(settings.folders, ["/Users/someone/Documents/Keep"])
+        // The old key stays, for a downgrade.
+        XCTAssertNotNil(defaults.data(forKey: NeverTouchSettings.legacyReorganizeKey))
+        // Removing it from the new list sticks: the old list isn't merged a second time.
+        settings.remove("/Users/someone/Documents/Keep")
+        settings.save(to: defaults)
+        XCTAssertEqual(NeverTouchSettings.load(from: defaults).folders, [])
+    }
+
+    func testPathsAreNormalized() throws {
+        let keep = try folder("Documents/Keep")
+        let inner = try file("Documents/Keep/a.txt")
+        // Trailing slash.
+        XCTAssertNotNil(checker(NeverTouchSettings(folders: [keep.path + "/"])).protection(for: inner))
+        // /var and /private/var name the same folder (temporary folders live there).
+        let variants = [inner.path, inner.path.hasPrefix("/private/") ? String(inner.path.dropFirst(8)) : "/private" + inner.path]
+        for variant in variants where fileManager.fileExists(atPath: variant) {
+            XCTAssertNotNil(checker(NeverTouchSettings(folders: [keep.path])).protection(forPath: variant), variant)
+        }
+        let listedOther = keep.path.hasPrefix("/private/") ? String(keep.path.dropFirst(8)) : "/private" + keep.path
+        if fileManager.fileExists(atPath: listedOther) {
+            XCTAssertNotNil(checker(NeverTouchSettings(folders: [listedOther])).protection(for: inner))
+        }
+        XCTAssertEqual(NeverTouch.normalized(keep.path + "/./sub/.."), NeverTouch.normalized(keep.path))
+        // A symlink to a protected folder is protected too.
+        let link = home.appendingPathComponent("Desktop/KeepLink")
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: keep)
+        XCTAssertNotNil(checker(NeverTouchSettings(folders: [keep.path])).protection(forPath: link.path + "/a.txt"))
+    }
+
+    func testMarkerLookupsAreCachedAndCanBeReset() throws {
+        let project = try folder("Documents/Plain")
+        let first = try file("Documents/Plain/a.txt")
+        let never = checker()
+        XCTAssertNil(never.protection(for: first))
+        let cached = never.cachedFolderCount
+        XCTAssertGreaterThan(cached, 0)
+        for index in 0..<50 { XCTAssertNil(never.protection(for: try file("Documents/Plain/f\(index).txt"))) }
+        XCTAssertEqual(never.cachedFolderCount, cached)
+        // A marker added during a run is seen after a reset.
+        try Data().write(to: project.appendingPathComponent("Package.swift"))
+        XCTAssertNil(never.protection(for: first))
+        never.resetCache()
+        XCTAssertEqual(never.cachedFolderCount, 0)
+        XCTAssertEqual(never.protection(for: first), .automatic(folder: path("Documents/Plain"), marker: "Package.swift"))
+        XCTAssertEqual(never.discovered, [NeverTouchFound(path: path("Documents/Plain"), marker: "Package.swift")])
+    }
+
+    func testFoundFoldersAreRememberedOnce() {
+        var settings = NeverTouchSettings()
+        XCTAssertTrue(settings.remember([NeverTouchFound(path: "/a/b", marker: ".git")]))
+        XCTAssertFalse(settings.remember([NeverTouchFound(path: "/a/b", marker: ".git")]))
+        XCTAssertEqual(settings.found.count, 1)
+        XCTAssertFalse(settings.isAllowed("/a/b"))
+        settings.setAllowed("/a/b/", true)
+        XCTAssertTrue(settings.isAllowed("/a/b"))
+    }
+
+    func testReasonLabels() {
+        XCTAssertEqual(NeverTouchReason.automatic(folder: "/x", marker: ".git").label, "has .git")
+        XCTAssertEqual(NeverTouchReason.listed(folder: "/x").label, "On your list")
+        XCTAssertTrue(NeverTouchReason.listed(folder: "/x").blocksSorting)
+        XCTAssertFalse(NeverTouchReason.automatic(folder: "/x", marker: ".obsidian").blocksSorting, "a favorite in a found vault still gets files")
+    }
+
+    func testReviewFixes() throws {
+        // Case doesn't matter on a Mac disk (most are case-insensitive; skip this part on one that isn't).
+        try file("Downloads/package.json")
+        try file("Downloads/a.txt")
+        let caseSensitive = (try? home.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames ?? false
+        if !caseSensitive {
+            let lower = home.path + "/downloads/a.txt"
+            XCTAssertNil(checker().protection(forPath: lower, isFolder: false), "a stray package.json doesn't lock ~/downloads")
+            var settings = NeverTouchSettings()
+            settings.add(try folder("Documents/Keep").path)
+            XCTAssertNotNil(checker(settings).protection(forPath: home.path + "/documents/keep/x.txt", isFolder: false))
+        }
+        // Marker names in other case still count.
+        try file("Documents/Notes/claude.md")
+        try file("Documents/Notes/n.txt")
+        XCTAssertNotNil(checker().protection(for: home.appendingPathComponent("Documents/Notes/n.txt"), isFolder: false))
+        // iCloud Drive and cloud storage roots aren't locked by a stray file.
+        try file("Library/Mobile Documents/com~apple~CloudDocs/package.json")
+        try file("Library/Mobile Documents/com~apple~CloudDocs/b.txt")
+        XCTAssertNil(checker().protection(for: home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/b.txt"), isFolder: false))
+        try file("Library/CloudStorage/Dropbox/AGENTS.md")
+        try file("Library/CloudStorage/Dropbox/c.txt")
+        XCTAssertNil(checker().protection(for: home.appendingPathComponent("Library/CloudStorage/Dropbox/c.txt"), isFolder: false))
+        // A symlink inside a repo belongs to the repo, wherever it points.
+        let repo = try folder("Documents/Repo")
+        try folder("Documents/Repo/.git")
+        let outside = try file("Documents/outside.txt")
+        let link = repo.appendingPathComponent("link.txt")
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: outside)
+        XCTAssertNotNil(checker().protection(for: link, isFolder: false))
+    }
+
+    func testAnUnreadableSavedListIsKeptNotMigratedOver() throws {
+        let suite = "NeverTouchTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("not json".utf8), forKey: NeverTouchSettings.key)
+        defaults.set(try JSONEncoder().encode([["path": "/tmp/old"]]), forKey: NeverTouchSettings.legacyReorganizeKey)
+        var loaded = NeverTouchSettings.load(from: defaults)
+        XCTAssertEqual(defaults.data(forKey: NeverTouchSettings.key), Data("not json".utf8), "nothing overwritten")
+        // A later save keeps the unreadable list aside instead of losing it.
+        loaded.add("/tmp/new")
+        loaded.save(to: defaults)
+        XCTAssertEqual(defaults.data(forKey: NeverTouchSettings.unreadableKey), Data("not json".utf8))
+    }
+}

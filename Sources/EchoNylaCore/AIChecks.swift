@@ -10,13 +10,23 @@ public struct FileDecision: Equatable, Sendable {
     public var proposedName: String?
     /// One or two sentences on what the file is.
     public var summary: String
+    /// Which model answered (set by the app after the checks; the checks never look at it).
+    public var provenance: AnswerProvenance?
 
-    public init(destinationID: String?, isConfident: Bool, reason: String, proposedName: String?, summary: String) {
+    public init(destinationID: String?, isConfident: Bool, reason: String, proposedName: String?, summary: String,
+                provenance: AnswerProvenance? = nil) {
         self.destinationID = destinationID
         self.isConfident = isConfident
         self.reason = reason
         self.proposedName = proposedName
         self.summary = summary
+        self.provenance = provenance
+    }
+
+    /// The model that answered, for reasons: "Apple Intelligence", or the Claude model's name.
+    public var answeredBy: String {
+        guard provenance?.provider == .claude else { return "Apple Intelligence" }
+        return provenance?.modelDisplayName ?? provenance?.modelID ?? "Claude"
     }
 }
 
@@ -54,7 +64,7 @@ public enum DecisionCheck {
     }
 
     public static func oneLine(_ text: String, limit: Int, fallback: String) -> String {
-        let clean = TextTools.collapseWhitespace(text)
+        let clean = TextTools.collapseWhitespace(TextTools.removingInvisibles(text))
         guard !clean.isEmpty else { return fallback }
         return clean.count > limit ? String(clean.prefix(limit - 1)) + "…" : clean
     }
@@ -80,9 +90,24 @@ public enum RenameCheck {
         }
         stem = String(kept)
         stem = TextTools.collapseWhitespace(stem).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        // A file with no extension doesn't get one from the model ("download" can't become
+        // "Invoice.command"); a .tar.gz keeps both parts.
+        if originalExtension.isEmpty {
+            while let dot = stem.lastIndex(of: "."), TextTools.isKnownExtension(String(stem[stem.index(after: dot)...])) {
+                stem = String(stem[..<dot]).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+            }
+        }
         guard (2...80).contains(stem.count), stem.filter(\.isLetter).count >= 2,
               !generic.contains(stem.lowercased()) else { return nil }
-        let name = originalExtension.isEmpty ? stem : stem + "." + originalExtension
+        var ending = originalExtension.isEmpty ? "" : "." + originalExtension
+        let originalStem = URL(fileURLWithPath: original).deletingPathExtension().lastPathComponent
+        if !originalExtension.isEmpty, originalStem.lowercased().hasSuffix(".tar") {
+            ending = ".tar" + ending
+            if stem.lowercased().hasSuffix(".tar") { stem = String(stem.dropLast(4)) }
+        }
+        let name = stem + ending
+        // macOS allows 255 bytes in a name.
+        guard name.utf8.count <= 250 else { return nil }
         return name == original ? nil : name
     }
 }
@@ -124,9 +149,9 @@ public enum GroupCheck {
     }
 
     public static func validFolderName(_ value: String) -> String? {
-        let name = TextTools.collapseWhitespace(value).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        let name = TextTools.collapseWhitespace(TextTools.removingInvisibles(value)).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
         guard (2...40).contains(name.count), name != ".", name != "..", name.filter(\.isLetter).count >= 2,
-              !name.contains("/"), !name.contains("\\"), !name.contains(":") else { return nil }
+              !name.contains("/"), !name.contains("\\"), !name.contains(":"), !TextTools.looksLikeBundle(name) else { return nil }
         return name
     }
 
@@ -191,7 +216,7 @@ public enum DecisionPrompt {
             let key = sample.lowercased()
             guard !seen.contains(key) else { continue }
             seen.insert(key)
-            lines.append("“\(TextTools.redactLongNumbers(sample))” → \(folder.name)")
+            lines.append("“\(TextTools.redactLongNumbers(TextTools.promptLine(sample)))” → \(folder.name)")
         }
         return lines
     }

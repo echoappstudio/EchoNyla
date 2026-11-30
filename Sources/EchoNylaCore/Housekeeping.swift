@@ -153,7 +153,7 @@ public enum SetupSuggestions {
 
     /// The prompt for a drafted "What goes here" note: the folder's name and some of its file names.
     public static func notePrompt(folderName: String, fileNames: [String]) -> String {
-        let names = fileNames.prefix(15).map { "- " + TextTools.redactLongNumbers($0) }.joined(separator: "\n")
+        let names = fileNames.prefix(15).map { "- " + TextTools.redactLongNumbers(TextTools.promptLine($0)) }.joined(separator: "\n")
         return "Folder: \(TextTools.redactLongNumbers(folderName))\nFiles in it:\n\(names)"
     }
 

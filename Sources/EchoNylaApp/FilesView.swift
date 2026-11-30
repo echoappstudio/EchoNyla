@@ -914,7 +914,9 @@ struct FileSmarts: View {
 
     var body: some View {
         let insight = item.isFolder ? nil : model.insight(for: item)
-        let betterName = insight.flatMap { $0.nameIsSure ? $0.proposedName : nil }.flatMap { $0 == item.name ? nil : $0 }
+        // Files in a Never Touch folder get no rename suggestions.
+        let betterName = model.isProtected(item.url, isFolder: false) ? nil
+            : insight.flatMap { $0.nameIsSure ? $0.proposedName : nil }.flatMap { $0 == item.name ? nil : $0 }
         let flags = ClutterCheck.flags(item, isCopy: browser.copies[item.id] != nil, isUsedInstaller: browser.usedInstallers.contains(item.id))
         let suggestion = item.isFolder ? nil : model.quickSuggestion(for: item)
         HStack(spacing: 5) {
@@ -930,7 +932,7 @@ struct FileSmarts: View {
                         .truncationMode(.middle)
                 }
                 .buttonStyle(.plain)
-                .help("A clearer name from Apple Intelligence. Click to rename it to “\(betterName)”.")
+                .help("A clearer name from \(model.modelName). Click to rename it to “\(betterName)”.")
             }
             ForEach(flags, id: \.self) { flag in
                 Text(flag.title)
@@ -1201,10 +1203,10 @@ struct FileMenu: View {
             if model.favoriteID(at: item.path) == nil {
                 Button("Add to Favorite Folders") { model.addFavorite(item.url) }
             }
-        } else if model.aiReady {
-            Button("Ask Apple Intelligence What It Is") {
-                if !model.previewPaneShown { model.togglePreviewPane() }
-                model.select(item.url)
+        } else if model.paneUsesApple(item.url) ? model.appleReady : model.aiReady {
+            // The pane's description comes from Apple Intelligence whenever it can (free, on this Mac).
+            Button("Ask \(model.paneUsesApple(item.url) ? "Apple Intelligence" : model.modelName) What It Is") {
+                model.askAboutFileInPane(item.url)
             }
         }
         Divider()

@@ -40,7 +40,7 @@ public enum ModelPrompt {
         var lines: [String] = []
         if hasPicture { lines.append("A picture of the file comes after these facts.") }
         lines.append(facts.promptText(textLimit: 1_500))
-        if let currentFolderName { lines.append("The file is now in the folder \"\(currentFolderName)\". Keep it there only if it fits that folder's note.") }
+        if let currentFolderName { lines.append("The file is now in the folder \"\(TextTools.promptLine(currentFolderName))\". Keep it there only if it fits that folder's note.") }
         if !examples.isEmpty {
             lines.append("How this person filed similar files before:")
             lines += examples.map { "- " + $0 }
@@ -62,6 +62,16 @@ public enum PictureNeed {
         // Only CSV and TSV are read as text; other spreadsheets need their picture.
         case .spreadsheet: return !["csv", "tsv"].contains(facts.fileExtension) || letters(in: facts.text) < enoughLetters
         default: return false
+        }
+    }
+
+    /// Whether a picture also goes to Claude, off this Mac: only when the words don't say enough,
+    /// for pictures and videos too. A screenshot whose text was read goes as text only, where long
+    /// numbers are hidden; a picture would carry them.
+    public static func wantedOffDevice(_ facts: FileFacts) -> Bool {
+        switch facts.kind {
+        case .image, .video: return letters(in: facts.text) < enoughLetters
+        default: return wanted(facts)
         }
     }
 
@@ -328,7 +338,7 @@ public enum FolderProfile {
 
     /// The question for a folder's note: what the sampled files are.
     public static func notePrompt(folderName: String, descriptions: [String]) -> String {
-        let lines = descriptions.prefix(sampleSize).map { "- " + TextTools.redactLongNumbers($0) }.joined(separator: "\n")
+        let lines = descriptions.prefix(sampleSize).map { "- " + TextTools.redactLongNumbers(TextTools.promptLine($0)) }.joined(separator: "\n")
         return "These files are in the folder \"\(TextTools.redactLongNumbers(folderName))\":\n\(lines)\n"
             + "Write one short sentence saying what kind of files belong in this folder, using the specific names, "
             + "apps, companies or subjects they share. No more than 20 words. Answer with the sentence only."

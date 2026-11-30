@@ -328,9 +328,9 @@ struct IntelligenceCard: View {
         HStack(spacing: 10) {
             tile(available: available)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Apple Intelligence")
+                Text(model.modelName)
                     .font(.system(size: 12.5, weight: .semibold))
-                Text(model.aiUnavailableReason ?? "On-device, private to this Mac")
+                Text(model.aiUnavailableReason ?? (model.claudeAnswers ? "Sends file details to Anthropic" : "On-device, private to this Mac"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(available ? NylaStyle.brass.opacity(0.9) : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -504,8 +504,8 @@ struct CleanUpTab: View {
                     .buttonStyle(.brass)
                 CleanupFolderMenu()
                 Spacer()
-                if model.cleanupFolder != nil, model.aiReady, model.cleanupProgress == nil {
-                    Button("Ask \(model.modelName) Again", systemImage: "sparkles") { model.askAIAboutCleanup() }
+                if model.cleanupFolder != nil, model.aiReady, model.cleanupProgress == nil, model.cleanupProtection == nil {
+                    Button("Ask \(model.modelName) Again", systemImage: "sparkles") { model.askAIAboutCleanup(fresh: true) }
                         .buttonStyle(.pill)
                 }
             }
@@ -513,15 +513,25 @@ struct CleanUpTab: View {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Caption(progress)
+                    Spacer()
+                    Button("Stop") { model.stopCleanupReview() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
                 }
             }
             if model.aiReady, !model.hasDescribedFolders, !model.favoriteFolders.isEmpty {
                 Caption("\(model.modelName) won't suggest any of your folders until one is set to Sort into this, with a note or learned from its files (Folders & Rules). It still offers clearer names.")
             }
+            if model.claudeSettings.isOn, model.claudeIsPaused { ClaudeStatusLine(compact: true) }
+            if model.cleanupProtectedCount > 0 {
+                Caption("Left out \(AppModel.count(model.cleanupProtectedCount, "protected file")) (Never Touch).")
+            }
             if model.cleanupFolder == nil {
                 ContentUnavailableView("Choose a folder to clean up", systemImage: "sparkles.rectangle.stack",
                                        description: Text(emptyHint))
                     .frame(maxWidth: .infinity, minHeight: 220)
+            } else if let reason = model.cleanupProtection {
+                Card { Caption("Clean Up leaves \(model.cleanupTitle) alone because \(AppModel.protectionText(reason)). You can change this in Folders & Rules, under Never Touch.") }
             } else if model.cleanupRows.isEmpty && model.trashRows.isEmpty {
                 Card { Caption("No loose files to review in \(model.cleanupTitle).") }
             } else {
@@ -693,7 +703,7 @@ struct CleanUpTab: View {
         let count = model.unsureCleanupNameCount
         if count > 0 {
             HStack {
-                Caption("\(count) name\(count == 1 ? "" : "s") Apple Intelligence isn't sure about (marked “not sure”). Look them over, then approve them all at once.")
+                Caption("\(count) name\(count == 1 ? "" : "s") \(model.modelName) isn't sure about (marked “not sure”). Look them over, then approve them all at once.")
                 Spacer()
                 Button("Approve All \(count) Not-Sure Name\(count == 1 ? "" : "s")") { confirmUnsureNames = true }
                     .buttonStyle(.pill)
@@ -839,7 +849,8 @@ struct FindTab: View {
             if let note = model.searchNote {
                 Caption(note)
             }
-            Caption(model.aiReady ? "Apple Intelligence turns your words into a search of your home folder, using the same index as Finder."
+            Caption(model.aiReady ? "\(model.modelName) turns your words into a search of your home folder, using the same index as Finder."
+                    + (model.claudeAnswers ? " What you type is sent to Anthropic; the search itself runs on this Mac." : "")
                     : "Searching names and text for your words. Turn on Apple Intelligence for dates, file types and websites.")
             ForEach(model.searchResults) { result in
                 SearchResultRow(result: result)
@@ -885,7 +896,7 @@ struct SearchResultRow: View {
             if model.explaining.contains(result.id) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Caption("Apple Intelligence is reading it…")
+                    Caption("Reading it…")
                 }
                 .padding(.leading, 38)
             } else if let explanation = model.explanations[result.id] {
@@ -939,6 +950,7 @@ struct FoldersTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 4)
             }
+            NeverTouchCard()
             FolderCheckCard()
             GroupBox("Rules") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -979,6 +991,72 @@ struct FoldersTab: View {
     }
 }
 
+/// Never Touch: folders whose files are never renamed, moved or read for Apple Intelligence by
+/// themselves. Your own list, and the project folders found automatically, with Allow Anyway.
+struct NeverTouchCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        GroupBox("Never Touch") {
+            VStack(alignment: .leading, spacing: 8) {
+                Caption("Nothing in these folders is renamed or moved by itself, and their files are never sent to Anthropic. Project folders (with .git, .obsidian, Package.swift and the like) are protected too.")
+                if model.neverTouch.folders.isEmpty {
+                    Caption("No folders on your list yet.")
+                }
+                ForEach(model.neverTouch.folders, id: \.self) { path in
+                    HStack(spacing: 8) {
+                        folderIcon
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                        Caption(shortPath(path))
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                        Spacer()
+                        Button("Remove") { model.removeNeverTouchFolder(path) }
+                            .buttonStyle(.borderless)
+                    }
+                }
+                Button("Add Folder…", systemImage: "folder.badge.plus") { model.addNeverTouchFolder() }
+                    .buttonStyle(.pill)
+                if !model.neverTouch.found.isEmpty {
+                    Text("Protected automatically")
+                        .font(.callout.weight(.medium))
+                        .padding(.top, 4)
+                    ForEach(model.neverTouch.found) { found in
+                        let allowed = model.neverTouch.isAllowed(found.path)
+                        // Allowed here, but still inside a folder on your list or another project.
+                        let stillProtected = allowed ? model.protection(for: URL(fileURLWithPath: found.path), isFolder: true) : nil
+                        HStack(spacing: 8) {
+                            folderIcon
+                            Text(URL(fileURLWithPath: found.path).lastPathComponent)
+                            Caption(stillProtected.map { "Still protected: \(AppModel.protectionText($0))" } ?? (allowed ? "Allowed" : "has \(found.marker)"))
+                            Caption(shortPath(found.path))
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                            Spacer()
+                            Button(allowed ? "Protect Again" : "Allow Anyway") { model.setNeverTouchAllowed(found.path, !allowed) }
+                                .buttonStyle(.borderless)
+                                .help(allowed ? "Protect this folder again" : "Not a project, so EchoNyla may sort its files")
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 4)
+        }
+        .onAppear { model.refreshNeverTouchFound() }
+    }
+
+    private var folderIcon: some View {
+        Image(nsImage: NSWorkspace.shared.icon(for: .folder))
+            .resizable()
+            .frame(width: 18, height: 18)
+    }
+
+    private func shortPath(_ path: String) -> String {
+        path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+    }
+}
+
 /// One favorite folder: Sort into this or Just for dragging, and for Sort-into folders the note and
 /// what was learned from the files in it.
 struct FavoriteFolderRow: View {
@@ -1007,6 +1085,15 @@ struct FavoriteFolderRow: View {
                 Button("Remove", role: .destructive) { model.removeFavorite(id: folder.id) }
                     .buttonStyle(.borderless)
             }
+            if let reason = model.protectedFavorites[folder.id] {
+                Label(reason.blocksSorting
+                      ? "Protected: \(AppModel.protectionText(reason)). Files go here only when you drop or move them yourself."
+                      : "Inside a project folder: \(AppModel.protectionText(reason)). New files can still be sorted here, but nothing in it is renamed, moved out or sent to Claude.",
+                      systemImage: "hand.raised")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 30)
+            }
             if folder.isSortTarget {
                 TextField("What goes here? (Learn From Its Files can write this)", text: Binding(
                     get: { folder.purpose ?? "" },
@@ -1019,7 +1106,7 @@ struct FavoriteFolderRow: View {
                     Spacer()
                     Button(folder.learnedAt == nil ? "Learn From Its Files" : "Learn Again") { model.learnFolder(id: folder.id) }
                         .buttonStyle(.borderless)
-                        .disabled(!model.aiReady || model.learningFolderID != nil)
+                        .disabled(!model.aiReady || model.learningFolderID != nil || model.protectedFavorites[folder.id] != nil)
                     if model.checkableFolders.contains(where: { $0.id == folder.id }) {
                         Button("Check This Folder") { model.checkFolder(id: folder.id) }
                             .buttonStyle(.borderless)
@@ -1036,9 +1123,9 @@ struct FavoriteFolderRow: View {
     }
 
     private var learnedText: String {
-        if model.learningFolderID == folder.id { return "Apple Intelligence is looking at the files in it…" }
+        if model.learningFolderID == folder.id { return "\(model.modelName) is looking at the files in it…" }
         guard let date = folder.learnedAt else {
-            return "Apple Intelligence hasn't looked at its files yet; it uses the note to decide what goes here."
+            return "\(model.modelName) hasn't looked at its files yet; it uses the note to decide what goes here."
         }
         let count = folder.learnedFrom ?? 0
         return "Learned from \(count) file\(count == 1 ? "" : "s") on \(date.formatted(date: .abbreviated, time: .omitted))."
@@ -1173,7 +1260,7 @@ struct SettingsTab: View {
                         Text("Minimum related files: \(model.minimumRelatedFileCount)")
                     }
                     Caption("A new folder is only suggested when at least this many files share a specific name (like a client or trip), never a broad word like school or finance. Default: 4.")
-                    SettingToggle("Let Apple Intelligence suggest new folders for related files", isOn: $model.aiGroupsEnabled)
+                    SettingToggle("Let \(model.modelName) suggest new folders for related files", isOn: $model.aiGroupsEnabled)
                         .disabled(!model.aiEnabled)
                     Caption("Off by default. When on, only for one specific project, trip, class or event with at least \(model.aiGroupMinimum) files. Suggestions always start unchecked.")
                 }
@@ -1207,7 +1294,9 @@ struct SettingsTab: View {
             }
             GroupBox("Privacy and safety") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Files, names, contents, rules and learning stay on this Mac. EchoNyla has no analytics. It only goes online to check for a new version of itself (GitHub). macOS may download Apple's own speech recognition for your language the first time it listens to a recording.", systemImage: "lock.shield")
+                    Label(model.claudeSettings.isOn
+                          ? "Your files, rules and history stay on this Mac. With Claude on, the details listed under Apple Intelligence and Claude are sent to Anthropic with your key. EchoNyla has no analytics. Otherwise it only goes online to check for a new version of itself (GitHub). macOS may download Apple's own speech recognition for your language the first time it listens to a recording."
+                          : "Files, names, contents, rules and learning stay on this Mac. EchoNyla has no analytics. It only goes online to check for a new version of itself (GitHub). macOS may download Apple's own speech recognition for your language the first time it listens to a recording.", systemImage: "lock.shield")
                         .fixedSize(horizontal: false, vertical: true)
                     Label("Nothing is ever permanently deleted. Every move and rename can be undone from Activity or Undo Last Move.", systemImage: "arrow.uturn.backward.circle")
                         .fixedSize(horizontal: false, vertical: true)

@@ -35,7 +35,7 @@ struct SetupHelperView: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 PageTitle("Suggested folders")
-                Caption("Folders in Documents and on your Desktop that you keep files in. Tick the ones to add. \"Sort into this\" folders get files from Apple Intelligence when they plainly match the note, and it learns what goes in each from the files already there. Edit the notes freely. \"Just for dragging\" folders are quick places to drop things.")
+                Caption("Folders in Documents and on your Desktop that you keep files in. Tick the ones to add. \"Sort into this\" folders get files from \(model.modelName) when they plainly match the note, and it learns what goes in each from the files already there. Edit the notes freely. \"Just for dragging\" folders are quick places to drop things.")
             }
             if model.isPreparingSetup {
                 HStack(spacing: 8) {
@@ -55,7 +55,7 @@ struct SetupHelperView: View {
                 .frame(minHeight: 220, maxHeight: 420)
             }
             if !model.aiReady {
-                Caption("Apple Intelligence isn't available, so the notes start empty. Folders without a note still get files from drag and drop, your rules and your own moves.")
+                Caption("No AI model is on, so the notes start empty. Folders without a note still get files from drag and drop, your rules and your own moves.")
             }
             HStack {
                 Spacer()
@@ -120,7 +120,7 @@ struct SetupCandidateRow: View {
                         .textFieldStyle(.roundedBorder)
                         if candidate.isDrafting {
                             ProgressView().controlSize(.mini)
-                                .help("Apple Intelligence is writing a note")
+                                .help("\(model.modelName) is writing a note")
                         }
                     }
                 }

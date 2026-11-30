@@ -2,24 +2,29 @@ import AppKit
 import EchoNylaCore
 import SwiftUI
 
-/// Settings → Apple Intelligence: on or off, reading inside files, and how sure it must be.
+/// Settings → Apple Intelligence and Claude: on or off, which model answers, reading inside
+/// files, and how sure it must be.
 struct ModelSettings: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         @Bindable var model = model
-        GroupBox("Apple Intelligence") {
+        GroupBox("Apple Intelligence and Claude") {
             VStack(alignment: .leading, spacing: 8) {
-                SettingToggle("Use Apple Intelligence on this Mac", isOn: $model.aiEnabled)
+                SettingToggle("Use AI to name and sort files", isOn: $model.aiEnabled)
+                ModelProviderSettings()
                 SettingToggle("Look inside files (text, the first minute of recordings and videos, and pictures of screenshots, photos, PDFs and documents)",
                               isOn: $model.readContents)
                     .disabled(!model.aiEnabled)
-                IntelligenceStatus()
+                // Claude's own status line above already says what answers.
+                if !(model.claudeSettings.isOn && model.claudeStatusText != nil) { IntelligenceStatus() }
                 Caption(barText)
-                if !OnDeviceModel.seesPictures {
+                if !OnDeviceModel.seesPictures, !model.claudeSettings.isOn {
                     Caption("Looking at pictures of files needs macOS 27. Until then it reads their text and what Apple's image recognition sees.")
                 }
-                Caption("It runs only on this Mac, never in the cloud. Long numbers such as account and card numbers are hidden from it. Everything still works with it off.")
+                Caption(model.claudeSettings.isOn
+                        ? "Apple Intelligence runs only on this Mac. Claude runs at Anthropic and gets the file details listed above. Long numbers such as account and card numbers are hidden from both in text and file names. A picture goes as it is, so Claude gets one only when the words aren't enough. Everything still works with AI off."
+                        : "Apple Intelligence runs only on this Mac, never in the cloud. Long numbers such as account and card numbers are hidden from it. Everything still works with it off.")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 4)
@@ -38,7 +43,7 @@ struct FolderCheckCard: View {
     var body: some View {
         GroupBox("Check folders") {
             VStack(alignment: .leading, spacing: 8) {
-                Caption("Apple Intelligence looks at every file in a Sort-into folder. Files that clearly belong in another folder move there by themselves, and files with names that say nothing get a proper name. Anything it isn't sure about is listed here. Files it checked before and left alone aren't checked again until they change. Undo All is in Activity.")
+                Caption("\(model.modelName) looks at every file in a Sort-into folder. Files that clearly belong in another folder move there by themselves, and files with names that say nothing get a proper name. Anything it isn't sure about is listed here. Files it checked before and left alone aren't checked again until they change. Undo All is in Activity.")
                 if let progress = model.folderCheckProgress {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)

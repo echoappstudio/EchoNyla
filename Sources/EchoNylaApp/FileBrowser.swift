@@ -479,10 +479,10 @@ final class FileBrowser: Identifiable {
         let run = searchRun
         Task { @MainActor in
             var request = SpotlightQuery.fallbackRequest(from: clean)
-            var usedAI = false
-            if model.aiReady, let understood = try? await OnDeviceModel.search(clean, today: AppModel.todayText()), !understood.isEmpty {
-                request = understood
-                usedAI = true
+            var searchedBy: String?
+            if let understood = await model.understand(clean) {
+                request = understood.request
+                searchedBy = understood.by
             }
             guard let query = SpotlightQuery.make(request) else {
                 isSearching = false
@@ -501,7 +501,7 @@ final class FileBrowser: Identifiable {
             searchResults = found
             isSearching = false
             selection = []
-            searchNote = AppModel.describe(request, usedAI: usedAI, count: found.count)
+            searchNote = AppModel.describe(request, searchedBy: searchedBy, count: found.count)
         }
     }
 
