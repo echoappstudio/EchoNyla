@@ -1073,13 +1073,18 @@ final class AppModel {
         // A rename made after the move is undone together with the move (not an older rename that
         // once left another file at the same place: that one keeps its Undo).
         let renamedAfterMove = ActivityEntry.renamesFollowing(activity, undone: receipts)
+        var marked = receipts
         for index in activity.indices {
             guard let receipt = activity[index].receipt else { continue }
             if receipts.contains(receipt) || renamedAfterMove.contains(activity[index].id) {
                 if !activity[index].isUndone { learnFromUndo(activity[index], receipt: receipt) }
                 activity[index].isUndone = true
+                marked.append(receipt)
             }
         }
+        // Undo Last Move no longer takes what's undone here (Undo All of a Clean Up would otherwise
+        // leave its renames in it, and a later file with one of those names could be moved).
+        if let last = lastMove, last.moves.contains(where: { marked.contains($0) }) { saveLastMove(last.removing(marked)) }
         saveActivity()
     }
 
