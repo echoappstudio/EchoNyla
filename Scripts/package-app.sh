@@ -8,7 +8,7 @@ APP="dist/EchoNyla.app"
 ICONSET="dist/AppIcon.iconset"
 ICON_OUT="dist/AppIcon-compiled"
 VERIFY_DIR="dist/verify-extracted"
-ZIP="dist/EchoNyla-3.7.1.zip"
+ZIP="dist/EchoNyla-3.7.2.zip"
 SIGNING_REPORT="dist/signing.txt"
 SIGN_MODE="${SIGN_MODE:-adhoc}"
 export SIGN_MODE
@@ -120,8 +120,8 @@ expect_plist() {
 plutil -lint "$APP/Contents/Info.plist"
 expect_plist LSUIElement true
 expect_plist LSMinimumSystemVersion 26.0
-expect_plist CFBundleShortVersionString 3.7.1
-expect_plist CFBundleVersion 30
+expect_plist CFBundleShortVersionString 3.7.2
+expect_plist CFBundleVersion 31
 # Finder's Services menu: "Sort with EchoNyla" and "Show in EchoNyla".
 expect_plist "NSServices:0:NSMessage" sortFiles
 expect_plist "NSServices:1:NSMessage" showInFiles
@@ -171,8 +171,8 @@ expect_plist_in() {
         exit 1
     fi
 }
-expect_plist_in "$EXTRACTED_APP" CFBundleShortVersionString 3.7.1
-expect_plist_in "$EXTRACTED_APP" CFBundleVersion 30
+expect_plist_in "$EXTRACTED_APP" CFBundleShortVersionString 3.7.2
+expect_plist_in "$EXTRACTED_APP" CFBundleVersion 31
 test -s "$EXTRACTED_APP/Contents/Resources/Metadata.appintents/extract.actionsdata"
 python3 -I Scripts/build-version.py "$EXTRACTED_APP/Contents/MacOS/EchoNyla" "$MIN_MACOS" "$SDK_MACOS"
 expect_plist_in "$EXTRACTED_APP" CFBundleIconName AppIcon

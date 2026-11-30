@@ -39,7 +39,7 @@ struct ReorganizeTab: View {
 
     private var neverTouchText: String {
         let count = model.neverTouch.folders.count
-        let base = "Never Touch folders and project folders (with .git, Package.swift and the like) are skipped."
+        let base = "Never Touch folders and project folders (code, Python setups, websites and saved course pages) are skipped."
         return count > 0 ? base + " You have \(count) on your list." : base
     }
 
@@ -57,7 +57,7 @@ struct ReorganizeTab: View {
         @Bindable var model = model
         return VStack(alignment: .leading, spacing: 4) {
             SettingToggle("Move exact copies to Trash by themselves", isOn: $model.trashExactCopies)
-            Caption("Only files whose every byte is the same as another file it went through. The one with the clearest name (or the oldest) stays. Undo All brings the copies back. This only happens in Deep Reorganize.")
+            Caption("Only a leftover copy next to the one it keeps, like “photo 2.jpg” beside “photo.jpg”, and only when every byte matches. Copies in other folders may be needed there, so they're listed for you, unchecked. Undo All brings the copies back. This only happens in Deep Reorganize.")
         }
     }
 

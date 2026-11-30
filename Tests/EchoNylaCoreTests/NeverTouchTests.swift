@@ -55,7 +55,7 @@ final class NeverTouchTests: XCTestCase {
     func testEachMarkerProtectsItsFolder() throws {
         for (index, marker) in NeverTouch.markerNames.enumerated() {
             let project = "Documents/Project\(index)"
-            if marker == ".git" || marker == ".obsidian" {
+            if [".git", ".obsidian", "conda-meta", "node_modules", "_assets"].contains(marker) {
                 try folder(project + "/" + marker)
             } else {
                 try file(project + "/" + marker)
@@ -253,5 +253,48 @@ final class NeverTouchTests: XCTestCase {
         loaded.add("/tmp/new")
         loaded.save(to: defaults)
         XCTAssertEqual(defaults.data(forKey: NeverTouchSettings.unreadableKey), Data("not json".utf8))
+    }
+
+    // What a Deep Reorganize of all of Downloads walked into in 3.7.1.
+    func testPythonSetupsMonoreposAndCoursePagesAreProjects() throws {
+        try file("Downloads/ch22env/pyvenv.cfg")
+        let venvFile = try file("Downloads/ch22env/lib/python3.14/site-packages/requests/api.py")
+        try file("Downloads/cobalt-main/pnpm-workspace.yaml")
+        let svelte = try file("Downloads/cobalt-main/web/src/routes/+page.svelte")
+        try folder("Downloads/Job Analysis/Templates/_assets/css")
+        let font = try file("Downloads/Job Analysis/Templates/_assets/webfonts/fa-solid-900.woff2")
+        let never = checker()
+        XCTAssertEqual(never.protection(for: venvFile), .automatic(folder: path("Downloads/ch22env"), marker: "pyvenv.cfg"))
+        XCTAssertEqual(never.protection(for: svelte), .automatic(folder: path("Downloads/cobalt-main"), marker: "pnpm-workspace.yaml"))
+        XCTAssertEqual(never.protection(for: font)?.folder, path("Downloads/Job Analysis/Templates"))
+        // Downloads itself is never a project, whatever lands in it.
+        XCTAssertNil(never.protection(for: try file("Downloads/loose.pdf")))
+    }
+
+    func testAWebsiteFolderIsProtectedEvenWithItsPageRenamed() throws {
+        try file("Downloads/site/Echo App Studio - Website.html")
+        let logo = try file("Downloads/site/assets/mark.svg")
+        try file("Downloads/page/Echo App Studio styles.css")
+        let woff = try file("Downloads/page/fonts/Inter.woff2")
+        let never = checker()
+        XCTAssertEqual(never.protection(for: logo), .automatic(folder: path("Downloads/site"), marker: NeverTouch.webMarker))
+        XCTAssertEqual(never.protection(for: woff)?.label, "has web page files")
+        // A page next to a file (not a folder) called "images", or a folder of pictures with no page, isn't a website.
+        try file("Downloads/notes/saved.html")
+        try file("Downloads/notes/images")
+        try folder("Downloads/photos/images")
+        XCTAssertNil(never.protection(for: try file("Downloads/notes/report.pdf")))
+        XCTAssertNil(never.protection(for: try file("Downloads/photos/images/beach.jpg")))
+    }
+
+    func testCodeSettingsFontsAndReadmesKeepTheirNames() {
+        for name in ["package.json", "+page.svelte", "api.ts", "proxy.js", "pyvenv.cfg", "md.cpython-314.pyc", "styles.css",
+                     "fa-solid-900.woff2", "README.md", "LICENSE", "index.html", "Makefile", "license-mit.txt", "main.swift"] {
+            XCTAssertTrue(KeepsItsName.applies(to: name), name)
+        }
+        for name in ["isec_a_00410.pdf", "IMG_9615.HEIC", "R47165.2.md", "Untitled 3.docx", "brand.zip", "saved page.html",
+                     "logo.svg", "notes.txt", "indexing notes.pdf"] {
+            XCTAssertFalse(KeepsItsName.applies(to: name), name)
+        }
     }
 }
