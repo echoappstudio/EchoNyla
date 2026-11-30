@@ -415,7 +415,9 @@ struct ActivityTab: View {
             if model.lastMove != nil {
                 Button("Undo Last Move", systemImage: "arrow.uturn.backward") { model.undoLastMove() }
             }
+            // Waiting files stay, so with only those (or nothing) listed there's nothing to clear.
             Button("Clear List") { model.clearActivity() }
+                .disabled(!model.activity.contains { $0.kind != .suggested })
         }
         .buttonStyle(.pill)
     }
@@ -505,7 +507,9 @@ struct CleanUpTab: View {
                     .buttonStyle(.brass)
                 CleanupFolderMenu()
                 Spacer()
-                if model.cleanupFolder != nil, model.aiReady, model.cleanupProgress == nil, model.cleanupProtection == nil {
+                // Only the loose files are asked about: with none, the button would do nothing.
+                if model.cleanupFolder != nil, model.aiReady, model.cleanupProgress == nil, model.cleanupProtection == nil,
+                   !model.cleanupRows.isEmpty {
                     Button("Ask \(model.modelName) Again", systemImage: "sparkles") { model.askAIAboutCleanup(fresh: true) }
                         .buttonStyle(.pill)
                 }
