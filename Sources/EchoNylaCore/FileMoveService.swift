@@ -151,9 +151,18 @@ public struct FileMoveService {
 
     /// True when the change already looks put back by hand: nothing is left where it put the file,
     /// and something is at the old place again (moved back in Finder, or Put Back from the Trash).
-    public func looksPutBack(_ receipt: FileMoveReceipt) -> Bool {
-        receipt.movedURL.standardizedFileURL != receipt.originalURL.standardizedFileURL
-            && !fileManager.fileExists(atPath: receipt.movedURL.path) && fileManager.fileExists(atPath: receipt.originalURL.path)
+    /// With `changedAt` (when the change was made), a file at the old place that was made after it
+    /// is a new one (this month's invoice.pdf after last month's was deleted), not the file put back:
+    /// moving and Put Back keep a file's creation date.
+    public func looksPutBack(_ receipt: FileMoveReceipt, changedAt: Date? = nil) -> Bool {
+        guard receipt.movedURL.standardizedFileURL != receipt.originalURL.standardizedFileURL,
+              !fileManager.fileExists(atPath: receipt.movedURL.path),
+              fileManager.fileExists(atPath: receipt.originalURL.path) else { return false }
+        if let changedAt, let made = (try? fileManager.attributesOfItem(atPath: receipt.originalURL.path))?[.creationDate] as? Date,
+           made > changedAt.addingTimeInterval(2) {
+            return false
+        }
+        return true
     }
 
     public func undo(_ receipt: MoveBatchReceipt) throws {

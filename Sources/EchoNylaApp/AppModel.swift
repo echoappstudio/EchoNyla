@@ -1034,7 +1034,7 @@ final class AppModel {
         }
         // Put back by hand already (moved back in Finder, Put Back from the Trash): nothing is moved,
         // but the change counts as undone, so the changes before it (a Clean Up rename) can go back too.
-        let byHand = mover.looksPutBack(receipt)
+        let byHand = mover.looksPutBack(receipt, changedAt: entry.date)
         do {
             if !byHand { try mover.undo(receipt) }
             handledPaths.insert(receipt.originalURL.path)

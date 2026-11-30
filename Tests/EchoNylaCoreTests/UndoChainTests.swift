@@ -54,7 +54,7 @@ final class UndoChainTests: XCTestCase {
     private func undo(_ id: UUID, in list: inout [ActivityEntry]) -> Bool {
         guard let entry = list.first(where: { $0.id == id }), !entry.isUndone, let receipt = entry.receipt,
               ActivityEntry.undoBlocker(list, for: id) == nil else { return false }
-        let byHand = mover.looksPutBack(receipt)
+        let byHand = mover.looksPutBack(receipt, changedAt: entry.date)
         do {
             if !byHand { try mover.undo(receipt) }
         } catch {
@@ -215,6 +215,52 @@ final class UndoChainTests: XCTestCase {
         XCTAssertFalse(mover.looksPutBack(receipt), "deleted, not put back")
         _ = try file("Report.pdf", in: source, "r")
         XCTAssertTrue(mover.looksPutBack(receipt))
+    }
+
+    /// The moved file was deleted, and later a new file with its old name arrived where it was
+    /// (next month's invoice.pdf): that isn't the file put back by hand, so its Undo doesn't count
+    /// as done (an automatic move's Undo would also teach a "no").
+    func testANewFileAtTheOldPlaceIsNotAFilePutBack() throws {
+        let root = try makeRoot()
+        let downloads = try folder("Downloads", in: root), bills = try folder("Bills", in: root)
+        let invoice = try file("invoice.pdf", in: downloads, "march")
+        var list: [ActivityEntry] = []
+        let moved = try move(invoice, into: bills, run: nil, in: &list)
+        let entry = try XCTUnwrap(list.first)
+        let receipt = try XCTUnwrap(entry.receipt)
+        try FileManager.default.removeItem(at: moved)
+        let april = try file("invoice.pdf", in: downloads, "april")
+        try FileManager.default.setAttributes([.creationDate: entry.date.addingTimeInterval(3600)], ofItemAtPath: april.path)
+
+        XCTAssertFalse(mover.looksPutBack(receipt, changedAt: entry.date), "a new file, made after the move")
+        XCTAssertFalse(undo(entry.id, in: &list))
+        XCTAssertFalse(list[0].isUndone)
+        XCTAssertEqual(text(april), "april")
+
+        // The file moved back in Finder keeps its creation date: it's put back.
+        try FileManager.default.setAttributes([.creationDate: entry.date.addingTimeInterval(-3600)], ofItemAtPath: april.path)
+        XCTAssertTrue(mover.looksPutBack(receipt, changedAt: entry.date))
+        XCTAssertTrue(undo(entry.id, in: &list))
+        XCTAssertTrue(list[0].isUndone)
+    }
+
+    /// Clean Up renamed IMG_1.jpg to Trip.jpg, Trip.jpg was deleted, and the camera made a new
+    /// IMG_1.jpg. The rename's Undo isn't "already back": an older move would then follow the name
+    /// to the new photo and its Undo would take that photo away.
+    func testANewFileUnderTheOldNameIsNotARenamePutBack() throws {
+        let root = try makeRoot()
+        let photos = try folder("Photos", in: root)
+        let image = try file("IMG_1.jpg", in: photos, "trip")
+        var list: [ActivityEntry] = []
+        let trip = try rename(image, to: "Trip.jpg", run: nil, in: &list)
+        let entry = try XCTUnwrap(list.first)
+        try FileManager.default.removeItem(at: trip)
+        let fresh = try file("IMG_1.jpg", in: photos, "new")
+        try FileManager.default.setAttributes([.creationDate: entry.date.addingTimeInterval(86_400)], ofItemAtPath: fresh.path)
+
+        XCTAssertFalse(mover.looksPutBack(try XCTUnwrap(entry.receipt), changedAt: entry.date))
+        XCTAssertFalse(undo(entry.id, in: &list))
+        XCTAssertEqual(text(fresh), "new")
     }
 
     /// Five files dropped on a tile where two can't move: the three that moved are one batch.
