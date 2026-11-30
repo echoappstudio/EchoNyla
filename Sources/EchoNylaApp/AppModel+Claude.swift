@@ -39,6 +39,11 @@ extension AppModel {
     /// One queue, so saves land in the order they were made and an older one never wins.
     private static let writeQueue = DispatchQueue(label: "com.echoapps.echonyla.claude-files", qos: .utility)
 
+    /// Quitting: waits for the Claude files still being written (the use this month).
+    static func finishClaudeWrites() {
+        writeQueue.sync {}
+    }
+
     private static func write<T: Encodable & Sendable>(_ value: T, to url: URL) {
         writeQueue.async {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

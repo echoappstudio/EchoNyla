@@ -677,6 +677,7 @@ final class AppModel {
                 return
             }
             folderLearnProgress = "Learning \(folder.name): \(number + 1) of \(files.count)…"
+            preparer.update(readContents: readContents, seesPictures: picturesWanted())
             let prepared = await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil)
             guard let answer = await askModel(prepared, url: file, instructions: instructions, folderNames: [], currentFolderName: nil,
                                               examples: [])?.value else { continue }
@@ -1370,6 +1371,10 @@ final class AppModel {
         for url in watchScopes { url.stopAccessingSecurityScopedResource() }
         watchScopes = []
         watchStates = [:]
+        // Files still waiting from a folder that's no longer watched (turned off or removed) aren't
+        // sorted by themselves anymore. Files sent by Shortcuts, Services or a drop still are.
+        let watched = Set(watchedFolderURLs().map(\.standardizedFileURL.path))
+        watchQueue.removeAll { queueRuns[$0.path] == nil && !watched.contains($0.deletingLastPathComponent().standardizedFileURL.path) }
         guard isWatching else { return }
         Notifier.shared.requestPermissionIfNeeded(enabled: notificationsEnabled)
         pollWatchedFolders()
@@ -1612,6 +1617,7 @@ final class AppModel {
                 // It may have joined Never Touch (or become a project) since the list was made.
                 if isProtected(file, isFolder: false) { continue }
                 folderCheckProgress = "Checking \(folder.name): \(number + 1) of \(files.count)…"
+                preparer.update(readContents: readContents, seesPictures: picturesWanted())
                 let prepared = await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil)
                 guard !Task.isCancelled, let judged = await judge(file, prepared: prepared, currentFolderName: folder.name) else { continue }
                 switch FolderCheck.verdict(currentFolderID: id, decision: judged) {
@@ -1981,6 +1987,7 @@ final class AppModel {
             let file = reorganizeQueue.removeFirst()
             reorganizeCurrent = file.lastPathComponent
             let started = Date()
+            preparer.update(readContents: readContents, seesPictures: picturesWanted())
             if fileManager.fileExists(atPath: file.path),
                !(await reorganize(file, prepared: await preparer.prepare(file, next: reorganizeQueue.first))) {
                 // Stopped while this file was with the model: the run finishes as asked, it doesn't pause.
@@ -2849,6 +2856,8 @@ final class AppModel {
         var factsByPath: [String: FileFacts] = [:]
         for (number, row) in candidates.enumerated() {
             guard cleanupReviewRun == run else { return }
+            // Moved or renamed since the list was made (Move Sure Ones while this runs): not asked about.
+            guard fileManager.fileExists(atPath: row.url.path) else { continue }
             // Its folder may have joined Never Touch (or become a project) since the list was made.
             if isProtected(row.url, isFolder: false) { continue }
             cleanupProgress = "\(modelName) is looking at \(number + 1) of \(candidates.count)…"

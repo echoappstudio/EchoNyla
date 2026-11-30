@@ -46,11 +46,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     /// Quitting: Activity and the Deep Reorganize run are written now, so Undo All after the next
-    /// launch puts back every change.
+    /// launch puts back every change. What was learned about files, their history and Claude's use too.
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared.writeActivityNow()
         AppModel.shared.saveReorganizeRun()
         AppModel.shared.saveReviewedFiles()
+        AppModel.shared.writeFilesStateNow()
+        AppModel.finishClaudeWrites()
     }
 }
 

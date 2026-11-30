@@ -47,13 +47,23 @@ struct PreparedFile: @unchecked Sendable {
 /// speech and picture are already being read.
 @MainActor
 final class FilePreparer {
-    private let readContents: Bool
-    private let seesPictures: Bool
+    private var readContents: Bool
+    private var seesPictures: Bool
     private var ahead: (url: URL, task: Task<PreparedFile, Never>)?
 
     init(readContents: Bool, seesPictures: Bool) {
         self.readContents = readContents
         self.seesPictures = seesPictures
+    }
+
+    /// The settings as they are now, before each file of a long run: "Look inside files" turned off
+    /// (or Claude turned off) mid-run is followed from the next file, and a file read ahead with the
+    /// old settings is read again.
+    func update(readContents: Bool, seesPictures: Bool) {
+        guard readContents != self.readContents || seesPictures != self.seesPictures else { return }
+        self.readContents = readContents
+        self.seesPictures = seesPictures
+        ahead = nil
     }
 
     /// `url`, read (or waited for, if it was read ahead), and starts reading `next`.

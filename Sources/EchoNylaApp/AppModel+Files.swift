@@ -207,6 +207,22 @@ extension AppModel {
         Task.detached(priority: .utility) { snapshot.save() }
     }
 
+    /// Quitting: what was learned about files and their history since the last save is written now.
+    /// The saves that wait a few seconds would never run.
+    func writeFilesStateNow() {
+        if insightsUnsaved > 0 {
+            insightsSaveTask?.cancel()
+            insightsSaveTask = nil
+            insightsUnsaved = 0
+            insights.save()
+        }
+        if let waiting = historySaveTask {
+            waiting.cancel()
+            historySaveTask = nil
+            history.save()
+        }
+    }
+
     /// Where a file belongs, for its row and hover card: what Apple Intelligence said, or else what
     /// your rules and moves say. Nil for files already in one of your favorite folders.
     typealias QuickSuggestion = (destinationID: String, folderName: String, isSure: Bool, why: SuggestionWhy)
@@ -290,6 +306,7 @@ extension AppModel {
         historySaveTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
+            historySaveTask = nil
             let snapshot = history
             Task.detached(priority: .utility) { snapshot.save() }
         }
