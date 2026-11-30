@@ -3,6 +3,23 @@ import XCTest
 @testable import EchoNylaCore
 
 final class SuggestionAndPolicyTests: XCTestCase {
+    /// Sorting a file that already sits in the folder picked for it (Shortcuts, Finder's Services
+    /// menu, a drop) neither moves it into the same folder nor offers that folder.
+    func testFileAlreadyInItsFolderStaysPut() {
+        XCTAssertEqual(AutoMoveDecision.move(destinationID: "bills", reason: "Rule").keepingInPlace(currentFolderID: "bills"),
+                       .suggest(destinationID: nil, reason: "Rule"))
+        XCTAssertEqual(AutoMoveDecision.suggest(destinationID: "bills", reason: "Looks like a bill").keepingInPlace(currentFolderID: "bills"),
+                       .suggest(destinationID: nil, reason: "Looks like a bill"))
+        // Another folder, no folder, a skip, or a file not in a favorite: unchanged.
+        let other = AutoMoveDecision.move(destinationID: "taxes", reason: "Rule")
+        XCTAssertEqual(other.keepingInPlace(currentFolderID: "bills"), other)
+        XCTAssertEqual(other.keepingInPlace(currentFolderID: nil), other)
+        let none = AutoMoveDecision.suggest(destinationID: nil, reason: "Not sure")
+        XCTAssertEqual(none.keepingInPlace(currentFolderID: "bills"), none)
+        let skip = AutoMoveDecision.skip(reason: "Installer")
+        XCTAssertEqual(skip.keepingInPlace(currentFolderID: "bills"), skip)
+    }
+
     func testExplicitRuleRoutesInvoicePDFToBills() {
         let destinations = [Destination(id: "bills", name: "Bills")]
         let rules = [DestinationRule(

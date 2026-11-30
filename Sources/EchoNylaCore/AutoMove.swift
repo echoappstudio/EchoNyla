@@ -8,6 +8,21 @@ public enum AutoMoveDecision: Equatable, Sendable {
     case suggest(destinationID: String?, reason: String)
     /// Leave it alone (still downloading, hidden, an installer…).
     case skip(reason: String)
+
+    /// The decision for a file that already sits in the favorite folder `currentFolderID`: a move
+    /// or suggestion to that same folder becomes a suggestion without a folder, so nothing is moved
+    /// (or offered) into the place it's already in. The reason stays, and a sure name can still be applied.
+    public func keepingInPlace(currentFolderID: String?) -> AutoMoveDecision {
+        guard let currentFolderID else { return self }
+        switch self {
+        case .move(let destinationID, let reason) where destinationID == currentFolderID:
+            return .suggest(destinationID: nil, reason: reason)
+        case .suggest(let destinationID?, let reason) where destinationID == currentFolderID:
+            return .suggest(destinationID: nil, reason: reason)
+        default:
+            return self
+        }
+    }
 }
 
 /// Decides when EchoNyla may move a file by itself.

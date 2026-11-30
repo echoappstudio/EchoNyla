@@ -761,7 +761,8 @@ final class AppModel {
         }
         let result = await evaluate(url)
         guard pending?.url == url else { return }
-        switch result.decision {
+        // Already in the folder it would go to: nothing to move, and no offer to move it there.
+        switch result.decision.keepingInPlace(currentFolderID: favoriteID(holding: url)) {
         case .move(let destinationID, let reason):
             pending = nil
             performMove(url, to: destinationID, kind: .autoMoved, detail: reason, ai: result.ai, enrich: result.ai == nil)
@@ -849,22 +850,31 @@ final class AppModel {
         // Several files are one batch: Undo Last Move and Undo All in Activity put back all of them.
         let run: (id: UUID, title: String)? = files.count > 1 ? (UUID(), "Dropped \(files.count) files on \(name)") : nil
         var receipts: [FileMoveReceipt] = []
+        var alreadyThere: [String] = []
         for url in files {
             handledPaths.insert(url.path)
             if pending?.url == url { pending = nil }
+            // Dropped on the folder it's already in: it stays (moving it there would only fail).
+            if favoriteID(holding: url) == destinationID {
+                alreadyThere.append(url.lastPathComponent)
+                continue
+            }
             // A file from a Never Touch folder isn't kept as an example: its name would reach Claude later.
             let fromProtected = isProtected(url, isFolder: false)
             // A folder is moved as asked, but never read, renamed by itself or kept as an example of a file.
             let folder = isFolder(url)
             // Not moved (the favorite folder is gone, the file couldn't be moved): nothing to learn from.
             guard let entryID = performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: !folder,
-                                            runID: run?.id, runTitle: run?.title) else { continue }
+                                            runID: run?.id, runTitle: run?.title, allowFolders: folder) else { continue }
             moved += 1
             if let receipt = activity.first(where: { $0.id == entryID })?.receipt { receipts.append(receipt) }
             if !fromProtected, !folder { remember(fileName: url.lastPathComponent, destinationID: destinationID) }
         }
         if receipts.count > 1 { saveLastMove(MoveBatchReceipt(moves: receipts)) }
         if moved > 1 { statusMessage = "Moved \(moved) files to \(name)." }
+        if moved == 0, let first = alreadyThere.first {
+            statusMessage = alreadyThere.count == 1 ? "\(first) is already in \(name)." : "Those are already in \(name)."
+        }
     }
 
     func cancelPendingDrop() {
@@ -907,7 +917,8 @@ final class AppModel {
 
     @discardableResult
     private func performMove(_ source: URL, to destinationID: String, kind: ActivityEntry.Kind, detail: String,
-                             ai: FileDecision?, enrich: Bool, notify: Bool = false, runID: UUID? = nil, runTitle: String? = nil) -> UUID? {
+                             ai: FileDecision?, enrich: Bool, notify: Bool = false, runID: UUID? = nil, runTitle: String? = nil,
+                             allowFolders: Bool = false) -> UUID? {
         if kind == .autoMoved {
             // Checked again here: a model answer can take seconds, and in that time the file may have
             // moved on, its folder or the target may have become protected, or the favorite may have
@@ -925,7 +936,7 @@ final class AppModel {
         // renamed by itself afterwards.
         let touchesProtected = enrich && (isProtected(source, isFolder: false) || isProtected(destination, isFolder: true))
         do {
-            let receipt = try move(source, into: destination)
+            let receipt = try move(source, into: destination, allowFolders: allowFolders)
             // A move made by itself doesn't take Undo Last Move from a batch you just approved
             // (Clean Up, several files); it can still be undone from Activity.
             if kind != .autoMoved || (lastMove?.moves.count ?? 0) <= 1 { saveLastMove(MoveBatchReceipt(moves: [receipt])) }
@@ -1542,7 +1553,8 @@ final class AppModel {
         let result = await evaluate(url)
         // Something else may have moved, renamed or protected it while the model was thinking.
         guard fileManager.fileExists(atPath: url.path), !isProtected(url, isFolder: false) else { return }
-        switch result.decision {
+        // Already in the folder it would go to (sorted from Shortcuts or Finder): it stays, and only a sure name is applied.
+        switch result.decision.keepingInPlace(currentFolderID: favoriteID(holding: url)) {
         case .move(let destinationID, let reason):
             let entryID = performMove(url, to: destinationID, kind: .autoMoved, detail: reason, ai: result.ai, enrich: result.ai == nil,
                                       notify: true, runID: run?.id, runTitle: run?.title)
@@ -3246,7 +3258,7 @@ final class AppModel {
         return try work()
     }
 
-    private func move(_ source: URL, into destination: URL) throws -> FileMoveReceipt {
+    private func move(_ source: URL, into destination: URL, allowFolders: Bool = false) throws -> FileMoveReceipt {
         appMovedPaths.insert(source.path)
         let sourceAccess = source.startAccessingSecurityScopedResource()
         let destinationAccess = destination.startAccessingSecurityScopedResource()
@@ -3254,7 +3266,7 @@ final class AppModel {
             if sourceAccess { source.stopAccessingSecurityScopedResource() }
             if destinationAccess { destination.stopAccessingSecurityScopedResource() }
         }
-        return try mover.move(source, to: destination)
+        return try mover.move(source, to: destination, allowFolders: allowFolders)
     }
 
     func remember(fileName: String, destinationID: String, file: URL? = nil) {

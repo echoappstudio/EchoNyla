@@ -275,6 +275,11 @@ extension AppModel {
         favoriteURLs.first { $0.value.path == path }?.key
     }
 
+    /// The favorite folder a file sits in right now (directly, not in a folder inside it), if any.
+    func favoriteID(holding url: URL) -> String? {
+        favoriteID(at: url.standardizedFileURL.deletingLastPathComponent().path)
+    }
+
     /// Up to nine favorite folders for the 1 to 9 keys: the ones you move files into most.
     var quickSortFolders: [FavoriteFolder] {
         var uses: [String: Int] = [:]
