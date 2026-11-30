@@ -96,7 +96,7 @@ extension AppModel {
         }
     }
 
-    /// When the Mac is back online, a "couldn't reach Anthropic" pause ends and the next file tests Claude.
+    /// When the Mac is back online, a "couldn't reach Anthropic" (or dropped-connection) pause ends and the next file tests Claude.
     private func watchNetwork() {
         guard networkWatch == nil else { return }
         let monitor = NWPathMonitor()

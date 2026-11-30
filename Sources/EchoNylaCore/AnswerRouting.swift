@@ -262,8 +262,10 @@ public actor ClaudeRouter: ModelAnswering {
     }
 
     /// The Mac is back online: a pause for "couldn't reach Anthropic" ends, and the next item tests Claude.
+    /// So does a pause for slow replies: connections lost when Wi-Fi drops count as slow replies.
     public func networkCameBack() {
-        guard let current = pause, current.reason == .unreachable, let until = current.until, until > clock() else { return }
+        guard let current = pause, current.reason == .unreachable || current.reason == .timedOut,
+              let until = current.until, until > clock() else { return }
         pause = ClaudePause(reason: current.reason, since: current.since, until: clock())
     }
 
