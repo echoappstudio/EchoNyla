@@ -53,13 +53,20 @@ public enum AIFolders {
 public enum DecisionCheck {
     /// The folder the model named, if it's exactly one of the folders it may choose.
     public static func destination(for answer: String, destinations: [Destination], locked: Set<String>) -> Destination? {
-        let clean = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”‘’."))
+        let raw = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”‘’."))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.lowercased() != "none", clean.lowercased() != "unknown" else { return nil }
-        let matches = AIFolders.choosable(destinations, locked: locked)
-            .filter { $0.name.compare(clean, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
-        guard matches.count == 1, let match = matches.first else { return nil }
+        let choosable = AIFolders.choosable(destinations, locked: locked)
+        func matches(_ name: String) -> [Destination] {
+            choosable.filter { $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+        }
+        // The answer as given first: a folder whose name ends in a full stop ("Acme Inc.") is one
+        // of the choices exactly like that, and would never match once the stop is trimmed.
+        let exact = matches(raw)
+        if exact.count == 1 { return exact[0] }
+        let loose = matches(clean)
+        guard loose.count == 1, let match = loose.first else { return nil }
         return match
     }
 

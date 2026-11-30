@@ -1056,3 +1056,105 @@ final class ClaudeRecordTests: XCTestCase {
         XCTAssertEqual(newer.modelID, "claude-x")
     }
 }
+
+/// Each kind of question, fed answers Claude should never give but might: every one ends with
+/// Apple's answer for that item (or a safe one), no pause, and the tokens counted.
+final class ClaudeMalformedAnswerTests: XCTestCase {
+    private let folders = [
+        Destination(id: "acme", name: "Acme Inc.", purpose: "Invoices and contracts from Acme"),
+        Destination(id: "bills", name: "Bills", purpose: "Utility and phone bills")
+    ]
+
+    private func makeRouter(_ replies: [FakeClaudeTransport.Reply]) async -> (ClaudeRouter, FakeClaudeTransport, FakeApple, FakeClock) {
+        let transport = FakeClaudeTransport(replies)
+        let apple = FakeApple()
+        let clock = FakeClock()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let router = ClaudeRouter(client: ClaudeClient(transport: transport), apple: apple, calendar: calendar, clock: { clock.now })
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: ClaudeFixtures.models)
+        return (router, transport, apple, clock)
+    }
+
+    private func reply(_ text: String, stopReason: String = "end_turn") -> FakeClaudeTransport.Reply {
+        .http(status: 200, body: ClaudeFixtures.message(text: text, stopReason: stopReason), headers: [:])
+    }
+
+    func testAFolderWhoseNameEndsInAFullStopCanBeChosen() {
+        // The schema offers "Acme Inc." exactly; trimming the stop used to leave no match.
+        XCTAssertEqual(DecisionCheck.destination(for: "Acme Inc.", destinations: folders, locked: [])?.id, "acme")
+        XCTAssertEqual(DecisionCheck.destination(for: "acme inc.", destinations: folders, locked: [])?.id, "acme")
+        XCTAssertEqual(DecisionCheck.destination(for: "\"Bills\".", destinations: folders, locked: [])?.id, "bills")
+        XCTAssertNil(DecisionCheck.destination(for: "Acme", destinations: folders, locked: []))
+        let facts = FileFacts(fileName: "scan0001.pdf", text: "Acme Inc. invoice for consulting, contract 12")
+        let answer = ModelAnswer(whatItIs: "An invoice from Acme Inc.", name: "Acme invoice", nameConfidence: 90,
+                                 folder: "Acme Inc.", folderConfidence: 95)
+        let checked = ModelDecisionCheck.check(answer, facts: facts, destinations: folders, locked: [])
+        XCTAssertEqual(checked.namedFolderID, "acme")
+        XCTAssertEqual(checked.decision.destinationID, "acme")
+    }
+
+    func testOddFileAnswersAreMadeSafe() async throws {
+        // Extra keys, a folder that isn't offered, a name with path separators and an extension,
+        // and scores outside 0...100 (one a fraction).
+        let odd = """
+        {"whatItIs": "A bill", "name": "../Acme/power bill.docx", "nameConfidence": 0.9, "folder": "Receipts",
+         "folderConfidence": 250, "reasoning": "extra", "folders": ["Bills"]}
+        """
+        let (router, _, apple, _) = await makeRouter([reply(odd)])
+        let input = FileAnswerInput(facts: FileFacts(fileName: "scan0001.pdf", text: "Acme power bill"), instructions: "Rules",
+                                    folderNames: folders.map(\.name))
+        let routed = try await router.answer(input)
+        XCTAssertEqual(routed.provenance.provider, .claude)
+        XCTAssertEqual(apple.calls, 0)
+        XCTAssertEqual(routed.value.folderConfidence, 100)
+        XCTAssertEqual(routed.value.nameConfidence, 1)
+        let checked = ModelDecisionCheck.check(routed.value, facts: input.facts, destinations: folders, locked: [])
+        XCTAssertNil(checked.namedFolderID, "a folder that wasn't offered is no folder")
+        XCTAssertNil(checked.decision.destinationID)
+        XCTAssertFalse(checked.decision.isConfident)
+        XCTAssertNil(checked.decision.proposedName, "a 1% name isn't shown")
+        let named = RenameCheck.acceptedName(original: "scan0001.pdf", proposed: SmartName.clean("../Acme/power bill.docx"))
+        XCTAssertEqual(named, "Acmepower bill.pdf", "no path separators, and the file keeps its own extension")
+    }
+
+    func testBadGroupNoteAndSearchAnswersGoToApple() async throws {
+        let (router, transport, apple, clock) = await makeRouter([
+            reply("not json"),
+            reply(#"{"groups": [{"name": "Denver trip", "files": [1, 2"#, stopReason: "max_tokens"),
+            reply(#"{"groups": [{"name": "Denver trip"}]}"#),
+            reply("  \n "),
+            reply("", stopReason: "refusal"),
+            reply(#"{"words": ["dentist"]}"#),
+            reply(#"{"words": ["dent"#, stopReason: "max_tokens")
+        ])
+        let groupsQuestion = GroupsQuestion(instructions: "Group rules", prompt: "1. a.pdf\n2. b.pdf")
+        for reason in [ClaudeSkipReason.badAnswer, .cutOff, .badAnswer] {
+            let groups = try await router.groups(groupsQuestion)
+            XCTAssertEqual(groups.provenance.provider, .apple)
+            XCTAssertEqual(groups.provenance.fallbackReason, reason)
+            XCTAssertEqual(groups.value, GroupsAnswer(groups: []))
+        }
+        let noteQuestion = NoteQuestion(instructions: "Note rules", prompt: "Folder: Bills")
+        for reason in [ClaudeSkipReason.badAnswer, .refused] {
+            let note = try await router.folderNote(noteQuestion)
+            XCTAssertEqual(note.provenance.provider, .apple)
+            XCTAssertEqual(note.provenance.fallbackReason, reason)
+            XCTAssertEqual(note.value, "none")
+        }
+        let searchQuestion = SearchQuestion(instructions: "Search rules", prompt: "Find: the dentist bill")
+        for reason in [ClaudeSkipReason.badAnswer, .cutOff] {
+            let found = try await router.search(searchQuestion)
+            XCTAssertEqual(found.provenance.provider, .apple)
+            XCTAssertEqual(found.provenance.fallbackReason, reason)
+            XCTAssertEqual(found.value.words, ["apple"])
+        }
+        XCTAssertEqual(apple.calls, 7)
+        XCTAssertEqual(transport.requestCount, 7)
+        let pause = await router.pause
+        XCTAssertNil(pause, "an unusable answer is about one item only")
+        let counts = await router.ledger.month(of: clock.now)["claude-haiku-5-5"]
+        XCTAssertEqual(counts?.calls, 7, "tokens spent on unusable answers still count")
+        XCTAssertEqual(counts?.files, 0)
+    }
+}
