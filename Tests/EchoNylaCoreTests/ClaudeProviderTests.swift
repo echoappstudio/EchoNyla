@@ -770,6 +770,32 @@ final class ClaudeRouterTests: XCTestCase {
         XCTAssertEqual(kept?.kind, .forbidden)
     }
 
+    func testTheModelListComingBackEndsARefusedKey() async throws {
+        let (router, _, _, _) = await makeRouter()
+        await router.noteKeyProblem(ClaudeFailure(kind: .badKey, httpStatus: 401))
+        // The same key pasted again after fixing it at Anthropic: the list now comes back.
+        await router.noteKeyAccepted()
+        let failure = await router.lastFailure
+        XCTAssertNil(failure, "Settings mustn't keep saying the key was refused")
+        let status = await router.status
+        XCTAssertEqual(status, .on(model: ClaudeFixtures.model("claude-haiku-5-5"), effort: .low))
+        // A pause for another reason isn't the key's to end.
+        await router.noteKeyProblem(ClaudeFailure(kind: .forbidden, httpStatus: 403))
+        await router.noteKeyAccepted()
+        let still = await router.status
+        XCTAssertEqual(still, .paused(.forbidden, until: nil))
+    }
+
+    func testAnAnswerClearsAnOldKeyFailure() async throws {
+        let (router, _, _, _) = await makeRouter([.http(status: 401, body: ClaudeFixtures.error("authentication_error", "invalid x-api-key"),
+                                                        headers: [:]), good])
+        _ = try await router.answer(input)
+        await router.tryAgainNow()
+        _ = try await router.answer(input)
+        let failure = await router.lastFailure
+        XCTAssertNil(failure, "the key works now, so a later setup problem isn't blamed on it")
+    }
+
     func testANewKeyEndsATimedPause() async throws {
         let (router, _, _, _) = await makeRouter([outOfCredits])
         _ = try await router.answer(input)

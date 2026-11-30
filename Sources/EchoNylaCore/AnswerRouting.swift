@@ -261,6 +261,16 @@ public actor ClaudeRouter: ModelAnswering {
         pause = ClaudePause(reason: ClaudeSkipReason(failure.kind), since: clock(), until: nil)
     }
 
+    /// The model list came back for this key, so Anthropic takes it: a "refused the key" pause and
+    /// failure from before (the same key pasted again after fixing it at Anthropic) are over.
+    public func noteKeyAccepted() {
+        if lastFailure?.kind == .badKey { lastFailure = nil }
+        if pause?.reason == .badKey {
+            pause = nil
+            epoch += 1
+        }
+    }
+
     /// The Mac is back online: a pause for "couldn't reach Anthropic" ends, and the next item tests Claude.
     /// So does a pause for slow replies: connections lost when Wi-Fi drops count as slow replies.
     public func networkCameBack() {
@@ -423,6 +433,8 @@ public actor ClaudeRouter: ModelAnswering {
         guard call.epoch == epoch else { return }
         badRequestsInRow = 0
         timeoutsInRow = 0
+        // The key works: an old "refused" or "not allowed" no longer describes it.
+        if lastFailure?.kind == .badKey || lastFailure?.kind == .forbidden { lastFailure = nil }
         endPause(testedBy: call)
     }
 

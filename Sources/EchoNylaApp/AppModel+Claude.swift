@@ -158,7 +158,9 @@ extension AppModel {
     func setClaudeOn(_ isOn: Bool) {
         guard claudeSettings.isOn != isOn else { return }
         claudeSettings.isOn = isOn
-        if isOn, claudeKey == nil, claudeHasKey { loadClaudeKey() }
+        // Read even when no key looked saved: the check with Claude off can fail (a locked
+        // keychain) and would otherwise ask for a key that is there.
+        if isOn, claudeKey == nil { loadClaudeKey() }
         // A failed read says to click Refresh Models, which is hidden with Claude off; turning it back
         // on reads the key again.
         if !isOn { claudeKeyMessage = nil }
@@ -260,6 +262,8 @@ extension AppModel {
                     refreshClaudeModels()
                     return
                 }
+                // Anthropic took the key: an old "refused the key" no longer holds.
+                await router.noteKeyAccepted()
                 if models.isEmpty {
                     claudeModelsNote = refreshFailedText(nil)
                 } else {
