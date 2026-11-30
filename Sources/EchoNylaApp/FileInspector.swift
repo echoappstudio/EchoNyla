@@ -136,7 +136,18 @@ enum FileInspector {
                 facts.text = String(String(decoding: data, as: UTF8.self).prefix(textLimit))
             }
         case .image:
-            if let image = NSImage(contentsOf: url), let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            // Read at most 4,096 pixels on the long side: a small file can hold a huge picture (a
+            // 20,000 pixel PNG is gigabytes once opened), and text is read just as well at this size.
+            // (ImageIO can't open SVG; NSImage draws it at its own size.)
+            let thumbnail = CGImageSourceCreateWithURL(url as CFURL, nil).flatMap {
+                CGImageSourceCreateThumbnailAtIndex($0, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 4_096
+                ] as CFDictionary)
+            }
+            let vector = facts.fileExtension == "svg" ? NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil) : nil
+            if let cgImage = thumbnail ?? vector {
                 facts.text = String(recognizedText(in: cgImage).prefix(textLimit))
                 facts.imageLabels = imageLabels(in: cgImage)
             }
@@ -159,7 +170,8 @@ enum FileInspector {
     static func firstPageImage(_ document: PDFDocument) -> CGImage? {
         guard let page = document.page(at: 0) else { return nil }
         let bounds = page.bounds(for: .mediaBox)
-        let scale = min(2.0, 1_600 / max(bounds.width, 1))
+        // A very tall page (a long receipt) is kept to a few thousand pixels too.
+        let scale = min(2.0, 1_600 / max(bounds.width, 1), 6_000 / max(bounds.height, 1))
         let thumbnail = page.thumbnail(of: NSSize(width: bounds.width * scale, height: bounds.height * scale), for: .mediaBox)
         return thumbnail.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }

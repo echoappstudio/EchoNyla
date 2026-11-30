@@ -178,7 +178,14 @@ final class AppModel {
     private(set) var setupCandidates: [SetupCandidate] = []
     /// The setup helper sheet in the main window.
     var isSetupOpen = false {
-        didSet { if isSetupOpen && !oldValue { prepareSetup() } }
+        didSet {
+            if isSetupOpen && !oldValue { prepareSetup() }
+            // Closed (Add, Cancel or Esc): the notes still being drafted aren't asked for anymore.
+            if !isSetupOpen {
+                setupDraftTask?.cancel()
+                setupDraftTask = nil
+            }
+        }
     }
     private(set) var isPreparingSetup = false
     /// Loose files in Downloads for the weekly reminder in the panel, or nil when it's hidden.
@@ -318,6 +325,9 @@ final class AppModel {
     @ObservationIgnored private var watchScopes: [URL] = []
     @ObservationIgnored private var watchQueue: [URL] = []
     @ObservationIgnored private var isProcessingQueue = false
+    @ObservationIgnored private var setupDraftTask: Task<Void, Never>?
+    /// The file the queue is working on right now, so the same file sent again (a Shortcut run twice) isn't sorted twice.
+    @ObservationIgnored private var processingPath: String?
     /// The batch the queued files belong to (several files dropped at once), for Undo All.
     /// The batch (Shortcuts, Services, several dropped files) each queued file belongs to, by path, so
     /// files arriving in a watched folder meanwhile, or a second batch, don't join its Undo All.
@@ -762,8 +772,12 @@ final class AppModel {
     /// Several files at once (or files dropped on the menu-bar icon): each one is handled like a new
     /// file in a watched folder, so the ones it's sure about move and the rest get suggestions in Activity.
     func receiveDrops(_ urls: [URL]) {
-        let files = urls.filter(\.isFileURL)
-        guard !files.isEmpty else { return }
+        // Sorting is for files: a folder dropped here would otherwise be judged, and even moved, as if it were one.
+        let files = urls.filter { $0.isFileURL && !isFolder($0) }
+        guard !files.isEmpty else {
+            if urls.contains(where: \.isFileURL) { userError = "EchoNyla sorts files, not folders." }
+            return
+        }
         if files.count == 1, let only = files.first {
             receiveDrop(only)
             return
@@ -797,6 +811,8 @@ final class AppModel {
         }
         let run = (id: UUID(), title: title)
         for url in files {
+            // Already waiting or being sorted (sent twice at once): it's sorted once, by the first run.
+            if url.path == processingPath || watchQueue.contains(where: { $0.path == url.path }) { continue }
             handledPaths.insert(url.path)
             watchQueue.append(url)
             queueRuns[url.path] = run
@@ -830,8 +846,10 @@ final class AppModel {
             if pending?.url == url { pending = nil }
             // A file from a Never Touch folder isn't kept as an example: its name would reach Claude later.
             let fromProtected = isProtected(url, isFolder: false)
-            performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: true)
-            if !fromProtected { remember(fileName: url.lastPathComponent, destinationID: destinationID) }
+            // A folder is moved as asked, but never read, renamed by itself or kept as an example of a file.
+            let folder = isFolder(url)
+            performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: !folder)
+            if !fromProtected, !folder { remember(fileName: url.lastPathComponent, destinationID: destinationID) }
         }
         if files.count > 1 { statusMessage = "Moved \(files.count) files to \(name)." }
     }
@@ -1268,9 +1286,11 @@ final class AppModel {
 
     var isWatching: Bool { watchDownloads || watchDesktop || !watchedFolders.isEmpty }
 
-    /// A file is waiting for a choice, being filed, searched for, or queued from watching. An update waits for this.
+    /// A file is waiting for a choice, being filed, searched for, or queued from watching, or Deep
+    /// Reorganize or Folder Check is going through files (a relaunch would lose that run). An update waits for this.
     var isBusyWithFiles: Bool {
         pending != nil || isProcessingQueue || !watchQueue.isEmpty || isSearching
+            || reorganizeStatus == .running || folderCheckTask != nil
     }
 
     func addWatchedFolder() {
@@ -1356,8 +1376,12 @@ final class AppModel {
         let now = Date()
         var foundProtected = false
         for folder in watchedFolderURLs() {
+            // A folder that can't be read right now (a drive that was ejected, a folder renamed away,
+            // macOS still asking for access) keeps what it knew. Looking at it as empty would forget the
+            // files already there, and every one of them would count as new and be sorted when it's back.
+            guard let files = readableSnapshots(of: folder) else { continue }
             var state = watchStates[folder.path] ?? FolderWatchState()
-            let ready = state.update(snapshots(of: folder), now: now)
+            let ready = state.update(files, now: now)
             watchStates[folder.path] = state
             learnFromFinderMoves(state.departed)
             // A file that has left frees its name: a new file arriving under it later (this month's
@@ -1412,9 +1436,14 @@ final class AppModel {
     }
 
     private func snapshots(of folder: URL) -> [FileSnapshot] {
+        readableSnapshots(of: folder) ?? []
+    }
+
+    /// The files in a folder, or nil when the folder can't be read at all.
+    private func readableSnapshots(of folder: URL) -> [FileSnapshot]? {
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         guard let urls = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
-            return []
+            return nil
         }
         return urls.compactMap { url in
             guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { return nil }
@@ -1430,7 +1459,9 @@ final class AppModel {
                 let url = watchQueue.removeFirst()
                 let run = queueRuns.removeValue(forKey: url.path)
                 guard fileManager.fileExists(atPath: url.path) else { continue }
+                processingPath = url.path
                 await handleNewFile(url, run: run)
+                processingPath = nil
             }
             isProcessingQueue = false
         }
@@ -1892,6 +1923,8 @@ final class AppModel {
             let started = Date()
             if fileManager.fileExists(atPath: file.path),
                !(await reorganize(file, prepared: await preparer.prepare(file, next: reorganizeQueue.first))) {
+                // Stopped while this file was with the model: the run finishes as asked, it doesn't pause.
+                if reorganizeStopped { break }
                 reorganizeQueue.insert(file, at: 0)
                 reorganizeStatus = .paused
                 statusMessage = "Deep Reorganize paused. \(aiUnavailableReason ?? "No AI model can answer right now.") Resume it once that's fixed."
@@ -2939,14 +2972,17 @@ final class AppModel {
         }
         isPreparingSetup = false
         guard drafts else { return }
-        Task { await draftSetupNotes() }
+        setupDraftTask?.cancel()
+        setupDraftTask = Task { await draftSetupNotes() }
     }
 
     private func draftSetupNotes() async {
         for candidate in setupCandidates {
+            guard !Task.isCancelled else { return }
             let names = snapshots(of: candidate.url).map { URL(fileURLWithPath: $0.path).lastPathComponent }
             let prompt = SetupSuggestions.notePrompt(folderName: candidate.url.lastPathComponent, fileNames: names)
             let draft = await askFolderNote(prompt)?.value
+            guard !Task.isCancelled else { return }
             guard let index = setupCandidates.firstIndex(where: { $0.id == candidate.id }) else { continue }
             setupCandidates[index].isDrafting = false
             if setupCandidates[index].note.isEmpty, let note = draft.flatMap(SetupSuggestions.cleanNote) {
