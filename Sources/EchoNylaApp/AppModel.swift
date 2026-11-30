@@ -841,6 +841,7 @@ final class AppModel {
         let files = urls.filter(\.isFileURL)
         guard !files.isEmpty, let name = destinationName(for: destinationID) else { return }
         statusMessage = nil
+        var moved = 0
         for url in files {
             handledPaths.insert(url.path)
             if pending?.url == url { pending = nil }
@@ -848,10 +849,12 @@ final class AppModel {
             let fromProtected = isProtected(url, isFolder: false)
             // A folder is moved as asked, but never read, renamed by itself or kept as an example of a file.
             let folder = isFolder(url)
-            performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: !folder)
+            // Not moved (the favorite folder is gone, the file couldn't be moved): nothing to learn from.
+            guard performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: !folder) != nil else { continue }
+            moved += 1
             if !fromProtected, !folder { remember(fileName: url.lastPathComponent, destinationID: destinationID) }
         }
-        if files.count > 1 { statusMessage = "Moved \(files.count) files to \(name)." }
+        if moved > 1 { statusMessage = "Moved \(moved) files to \(name)." }
     }
 
     func cancelPendingDrop() {
@@ -879,8 +882,8 @@ final class AppModel {
         }
         let wasSuggested = current.suggestionID == destinationID
         pending = nil
-        performMove(source, to: destinationID, kind: .moved,
-                    detail: wasSuggested ? (current.reason ?? "Your choice") : "Your choice", ai: nil, enrich: false)
+        guard performMove(source, to: destinationID, kind: .moved,
+                          detail: wasSuggested ? (current.reason ?? "Your choice") : "Your choice", ai: nil, enrich: false) != nil else { return }
         // A file from a Never Touch folder isn't kept as an example: its name would reach Claude later.
         if !isProtected(current.url, isFolder: false) { remember(fileName: source.lastPathComponent, destinationID: destinationID) }
     }
@@ -1120,11 +1123,19 @@ final class AppModel {
         activity.remove(at: index)
         persist(activity, key: Keys.activity)
         let url = URL(fileURLWithPath: entry.filePath)
-        performMove(url, to: target, kind: .moved, detail: entry.detail, ai: nil, enrich: false)
-        if let moved = activity.first, moved.kind == .moved, moved.fileName == entry.fileName {
-            activity[0].proposedName = entry.proposedName
-            activity[0].summary = entry.summary
-            activity[0].provenance = entry.provenance
+        // Not moved (the file was moved or deleted since, the folder is gone): nothing is learned, and a
+        // file still there keeps its suggestion.
+        guard let movedID = performMove(url, to: target, kind: .moved, detail: entry.detail, ai: nil, enrich: false) else {
+            if fileManager.fileExists(atPath: url.path) {
+                activity.insert(entry, at: min(index, activity.count))
+                persist(activity, key: Keys.activity)
+            }
+            return
+        }
+        if let moved = activity.firstIndex(where: { $0.id == movedID }) {
+            activity[moved].proposedName = entry.proposedName
+            activity[moved].summary = entry.summary
+            activity[moved].provenance = entry.provenance
             persist(activity, key: Keys.activity)
         }
         remember(fileName: url.lastPathComponent, destinationID: target)
@@ -3198,13 +3209,16 @@ final class AppModel {
     }
 
     /// Security-scoped bookmarks (from a Finder window) first, then plain ones (from the setup helper).
+    /// A folder moved to the Trash counts as gone (a bookmark follows it there), so nothing is sorted,
+    /// watched or cleaned in it. Put back from the Trash, it's found again.
     private func resolveBookmark(_ data: Data) -> (url: URL?, stale: Bool) {
         var stale = false
         if let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale) {
-            return (url, stale)
+            return PathTrail.isInTrash(url.path) ? (nil, false) : (url, stale)
         }
         stale = false
         let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+        if let url, PathTrail.isInTrash(url.path) { return (nil, false) }
         return (url, stale)
     }
 

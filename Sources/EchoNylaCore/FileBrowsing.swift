@@ -579,6 +579,12 @@ public enum PathTrail {
         let base = other.hasSuffix("/") ? String(other.dropLast()) : other
         return folder == base || folder.hasPrefix(base + "/")
     }
+
+    /// True when `path` is in a Trash (your own, a drive's or iCloud Drive's). A bookmark follows a
+    /// folder there, so a favorite moved to the Trash would otherwise still get files.
+    public static func isInTrash(_ path: String) -> Bool {
+        path.split(separator: "/").contains { $0 == ".Trash" || $0 == ".Trashes" }
+    }
 }
 
 /// The switch in System Settings › Privacy & Security that lets EchoNyla into a folder macOS keeps it out of.

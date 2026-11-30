@@ -163,6 +163,10 @@ final class FileBrowsingTests: XCTestCase {
         XCTAssertEqual(PathTrail.steps(to: "/Volumes/Backup/Photos", home: "/Users/me").map(\.name), ["Computer", "Volumes", "Backup", "Photos"])
         XCTAssertTrue(PathTrail.isInside("/Users/me/Documents/Bills", "/Users/me/Documents"))
         XCTAssertFalse(PathTrail.isInside("/Users/me/Documents2", "/Users/me/Documents"))
+        XCTAssertTrue(PathTrail.isInTrash("/Users/me/.Trash/Invoices"))
+        XCTAssertTrue(PathTrail.isInTrash("/Volumes/Backup/.Trashes/501/Invoices"))
+        XCTAssertFalse(PathTrail.isInTrash("/Users/me/Documents/.Trash notes"))
+        XCTAssertFalse(PathTrail.isInTrash("/Users/me/Documents/Invoices"))
     }
 
     func testPrivacySwitchNamesTheRightSetting() {
