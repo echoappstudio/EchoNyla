@@ -403,7 +403,9 @@ enum TimeText {
     static func relative(_ date: Date) -> String {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: Date())
+        // A change dated a moment ahead (the Trash's own time) would read "in 0 sec."
+        let now = Date()
+        return formatter.localizedString(for: min(date, now), relativeTo: now)
     }
 }
 
