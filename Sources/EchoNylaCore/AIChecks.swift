@@ -65,6 +65,9 @@ public enum DecisionCheck {
         // of the choices exactly like that, and would never match once the stop is trimmed.
         let exact = matches(raw)
         if exact.count == 1 { return exact[0] }
+        // In quotes ("\"Acme Inc.\""): the quotes go, the full stop stays.
+        let unquoted = matches(raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”‘’")).trimmingCharacters(in: .whitespacesAndNewlines))
+        if unquoted.count == 1 { return unquoted[0] }
         let loose = matches(clean)
         guard loose.count == 1, let match = loose.first else { return nil }
         return match

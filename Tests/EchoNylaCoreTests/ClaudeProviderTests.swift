@@ -1086,6 +1086,15 @@ final class ClaudeMalformedAnswerTests: XCTestCase {
         XCTAssertEqual(DecisionCheck.destination(for: "acme inc.", destinations: folders, locked: [])?.id, "acme")
         XCTAssertEqual(DecisionCheck.destination(for: "\"Bills\".", destinations: folders, locked: [])?.id, "bills")
         XCTAssertNil(DecisionCheck.destination(for: "Acme", destinations: folders, locked: []))
+        // In quotes, as Apple's model sometimes answers: the stop is part of the name.
+        XCTAssertEqual(DecisionCheck.destination(for: "\"Acme Inc.\"", destinations: folders, locked: [])?.id, "acme")
+        XCTAssertEqual(DecisionCheck.destination(for: "“Acme Inc.”", destinations: folders, locked: [])?.id, "acme")
+        // Two folders "Bills" and "Bills.": each answer picks its own, quoted or not.
+        let twins = [Destination(id: "plain", name: "Bills", purpose: "Bills"), Destination(id: "stop", name: "Bills.", purpose: "Other bills")]
+        XCTAssertEqual(DecisionCheck.destination(for: "Bills", destinations: twins, locked: [])?.id, "plain")
+        XCTAssertEqual(DecisionCheck.destination(for: "Bills.", destinations: twins, locked: [])?.id, "stop")
+        XCTAssertEqual(DecisionCheck.destination(for: "'Bills'", destinations: twins, locked: [])?.id, "plain")
+        XCTAssertEqual(DecisionCheck.destination(for: "\"Bills.\"", destinations: twins, locked: [])?.id, "stop")
         let facts = FileFacts(fileName: "scan0001.pdf", text: "Acme Inc. invoice for consulting, contract 12")
         let answer = ModelAnswer(whatItIs: "An invoice from Acme Inc.", name: "Acme invoice", nameConfidence: 90,
                                  folder: "Acme Inc.", folderConfidence: 95)
