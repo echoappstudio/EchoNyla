@@ -326,6 +326,8 @@ final class AppModel {
     @ObservationIgnored private var watchQueue: [URL] = []
     @ObservationIgnored private var isProcessingQueue = false
     @ObservationIgnored private var setupDraftTask: Task<Void, Never>?
+    /// A save of Activity waiting to be written (several changes a second are written once).
+    @ObservationIgnored private var activitySaveTask: Task<Void, Never>?
     /// The file the queue is working on right now, so the same file sent again (a Shortcut run twice) isn't sorted twice.
     @ObservationIgnored private var processingPath: String?
     /// The batch the queued files belong to (several files dropped at once), for Undo All.
@@ -451,7 +453,7 @@ final class AppModel {
         learningNos = Self.decode([LearningNo].self, key: Keys.learningNos, defaults: defaults) ?? []
         lastMove = Self.decode(MoveBatchReceipt.self, key: Keys.lastMove, defaults: defaults)
             ?? Self.decode(FileMoveReceipt.self, key: Keys.lastMove, defaults: defaults).map { MoveBatchReceipt(moves: [$0]) }
-        activity = Self.decode([ActivityEntry].self, key: Keys.activity, defaults: defaults) ?? []
+        activity = Self.loadActivity(defaults: defaults)
         watchedFolders = Self.decode([FavoriteFolder].self, key: Keys.watchedFolders, defaults: defaults) ?? []
         loadRecentCleanupFolders()
         // Test on My Files used to change the bar; it's fixed again now that the test is gone.
@@ -982,7 +984,7 @@ final class AppModel {
         activity[index].proposedName = decision.proposedName
         activity[index].summary = decision.summary.isEmpty ? nil : decision.summary
         activity[index].provenance = decision.provenance
-        persist(activity, key: Keys.activity)
+        saveActivity()
         if judged.renamesByItself, decision.proposedName != nil { applyProposedName(entryID, automatic: true) }
     }
 
@@ -1029,7 +1031,7 @@ final class AppModel {
     private func followName(from old: URL, to new: URL, except: FileMoveReceipt? = nil) {
         if let updated = ActivityEntry.followingName(activity, from: old, to: new) {
             activity = updated
-            persist(activity, key: Keys.activity)
+            saveActivity()
         }
         if let batch = lastMove?.followingName(from: old, to: new, except: except) { saveLastMove(batch) }
     }
@@ -1046,7 +1048,7 @@ final class AppModel {
                 activity[index].isUndone = true
             }
         }
-        persist(activity, key: Keys.activity)
+        saveActivity()
     }
 
     /// An undone move teaches EchoNyla: a move you made yourself is forgotten (you changed your mind),
@@ -1095,7 +1097,7 @@ final class AppModel {
         // A folder may have joined Never Touch (or become a project) since the name was suggested.
         if let reason = protection(for: url, isFolder: false) {
             activity[index].proposedName = nil
-            persist(activity, key: Keys.activity)
+            saveActivity()
             statusMessage = "Left \(url.lastPathComponent) alone: \(Self.protectionText(reason))."
             return false
         }
@@ -1126,14 +1128,14 @@ final class AppModel {
               let target = destinationID ?? activity[index].destinationID else { return }
         let entry = activity[index]
         activity.remove(at: index)
-        persist(activity, key: Keys.activity)
+        saveActivity()
         let url = URL(fileURLWithPath: entry.filePath)
         // Not moved (the file was moved or deleted since, the folder is gone): nothing is learned, and a
         // file still there keeps its suggestion.
         guard let movedID = performMove(url, to: target, kind: .moved, detail: entry.detail, ai: nil, enrich: false) else {
             if fileManager.fileExists(atPath: url.path) {
                 activity.insert(entry, at: min(index, activity.count))
-                persist(activity, key: Keys.activity)
+                saveActivity()
             }
             return
         }
@@ -1141,7 +1143,7 @@ final class AppModel {
             activity[moved].proposedName = entry.proposedName
             activity[moved].summary = entry.summary
             activity[moved].provenance = entry.provenance
-            persist(activity, key: Keys.activity)
+            saveActivity()
         }
         remember(fileName: url.lastPathComponent, destinationID: target)
     }
@@ -1151,7 +1153,7 @@ final class AppModel {
         guard let entry = activity.first(where: { $0.id == entryID }),
               let folder = chooseFolder(title: "Move \(entry.fileName) to…", prompt: "Move Here") else { return }
         activity.removeAll { $0.id == entryID }
-        persist(activity, key: Keys.activity)
+        saveActivity()
         moveToChosenFolder(URL(fileURLWithPath: entry.filePath), folder: folder, detail: entry.detail)
     }
 
@@ -1171,12 +1173,12 @@ final class AppModel {
 
     func dismiss(_ entryID: UUID) {
         activity.removeAll { $0.id == entryID }
-        persist(activity, key: Keys.activity)
+        saveActivity()
     }
 
     func clearActivity() {
         activity.removeAll { $0.kind != .suggested }
-        persist(activity, key: Keys.activity)
+        saveActivity()
     }
 
     func addActivity(_ entry: ActivityEntry) {
@@ -1187,7 +1189,7 @@ final class AppModel {
             if !stale.isEmpty { saveLastMove(lastMove?.removing(stale)) }
         }
         activity = ActivityEntry.adding(entry, to: activity)
-        persist(activity, key: Keys.activity)
+        saveActivity()
         if let receipt = entry.receipt { recordHistory(receipt) }
     }
 
@@ -3247,6 +3249,44 @@ final class AppModel {
     func persist<T: Encodable>(_ value: T, key: String) {
         guard let data = try? JSONEncoder().encode(value) else { return }
         defaults.set(data, forKey: key)
+    }
+
+    // MARK: Activity on disk
+
+    /// Activity is kept in its own file, not with the settings: a big batch keeps every one of its
+    /// changes so Undo All can put them all back, which can be more than settings are meant to hold.
+    static var activityFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("EchoNyla", isDirectory: true).appendingPathComponent("activity.json")
+    }
+
+    /// The saved Activity: from its file, or (the first launch after updating) from the settings.
+    private static func loadActivity(defaults: UserDefaults) -> [ActivityEntry] {
+        if let data = try? Data(contentsOf: activityFileURL), let list = try? JSONDecoder().decode([ActivityEntry].self, from: data) {
+            return list
+        }
+        return decode([ActivityEntry].self, key: Keys.activity, defaults: defaults) ?? []
+    }
+
+    /// Saves Activity a moment later, so a batch of thousands of files writes it about once a second,
+    /// not once per file. Quitting writes it at once.
+    func saveActivity() {
+        guard activitySaveTask == nil else { return }
+        activitySaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            AppModel.shared.writeActivityNow()
+        }
+    }
+
+    func writeActivityNow() {
+        activitySaveTask?.cancel()
+        activitySaveTask = nil
+        guard let data = try? JSONEncoder().encode(activity) else { return }
+        let url = Self.activityFileURL
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Once it's in its file, the copy in the settings (from before 3.7.1) isn't needed.
+        if (try? data.write(to: url, options: .atomic)) != nil { defaults.removeObject(forKey: Keys.activity) }
     }
 
     private static func decode<T: Decodable>(_ type: T.Type, key: String, defaults: UserDefaults) -> T? {

@@ -45,9 +45,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Quitting during Deep Reorganize: the changes not saved yet are saved, so Undo All after the
-    /// next launch puts back every one of them.
+    /// Quitting: Activity and the Deep Reorganize run are written now, so Undo All after the next
+    /// launch puts back every change.
     func applicationWillTerminate(_ notification: Notification) {
+        AppModel.shared.writeActivityNow()
         AppModel.shared.saveReorganizeRun()
         AppModel.shared.saveReviewedFiles()
     }
