@@ -37,6 +37,8 @@ struct ModelProviderSettings: View {
             Button("Save", action: saveKey)
                 .disabled(keyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
+        // A key pasted but not saved isn't kept once Claude is turned off or Settings closes.
+        .onDisappear { keyText = "" }
         if model.claudeHasKey { savedKeyRow }
         if let message = model.claudeKeyMessage { ErrorLabel(message: message).font(.caption) }
         modelPicker

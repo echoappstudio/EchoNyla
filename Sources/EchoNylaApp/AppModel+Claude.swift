@@ -84,8 +84,7 @@ extension AppModel {
     func startClaude() {
         // The key itself is read only when Claude is on; with it off, only whether one is saved.
         if claudeSettings.isOn {
-            claudeKey = ClaudeKeychain.read()
-            claudeHasKey = claudeKey != nil
+            loadClaudeKey()
         } else {
             claudeHasKey = ClaudeKeychain.hasKey
         }
@@ -93,7 +92,7 @@ extension AppModel {
         Task {
             await router.resetOnLaunch()
             await pushClaudeSettings()
-            if claudeSettings.isOn, claudeHasKey { refreshClaudeModels() }
+            if claudeSettings.isOn, claudeKey != nil { refreshClaudeModels() }
         }
     }
 
@@ -159,14 +158,25 @@ extension AppModel {
     func setClaudeOn(_ isOn: Bool) {
         guard claudeSettings.isOn != isOn else { return }
         claudeSettings.isOn = isOn
-        if isOn, claudeKey == nil, claudeHasKey {
-            claudeKey = ClaudeKeychain.read()
-            claudeHasKey = claudeKey != nil
-        }
+        if isOn, claudeKey == nil, claudeHasKey { loadClaudeKey() }
         saveClaudeSettings()
         // A list older than a day may name models that have since gone.
-        if isOn, claudeHasKey, claudeModels.isEmpty || ClaudeModelCache(models: claudeModels, fetchedAt: claudeModelsFetchedAt).isStale(now: Date()) {
+        if isOn, claudeKey != nil, claudeModels.isEmpty || ClaudeModelCache(models: claudeModels, fetchedAt: claudeModelsFetchedAt).isStale(now: Date()) {
             refreshClaudeModels()
+        }
+    }
+
+    /// Reads the saved key. When macOS won't hand it over, the key still shows as saved (so it can be
+    /// replaced or removed) and the reason is shown, not "Claude needs a key" alone.
+    private func loadClaudeKey() {
+        do {
+            claudeKey = try ClaudeKeychain.read()
+            claudeHasKey = claudeKey != nil
+            claudeKeyMessage = nil
+        } catch {
+            claudeKey = nil
+            claudeHasKey = true
+            claudeKeyMessage = (error as? ClaudeKeychain.Failure)?.message ?? "Couldn't read the saved key from the Keychain."
         }
     }
 
@@ -225,6 +235,11 @@ extension AppModel {
     /// Fetches the model list. On success it's saved and used; on failure the saved list stays.
     /// A model is never swapped for another: a choice the list can't meet shows as needing setup.
     func refreshClaudeModels() {
+        // A saved key macOS wouldn't hand over before: ask for it again.
+        if claudeKey == nil, claudeHasKey, claudeSettings.isOn, !claudeRefreshingModels {
+            loadClaudeKey()
+            if claudeKey != nil { Task { await pushClaudeSettings() } }
+        }
         guard let key = claudeKey, !claudeRefreshingModels else { return }
         claudeRefreshingModels = true
         Task {
@@ -514,11 +529,14 @@ extension AppModel {
         let files = "\(total.files) file\(total.files == 1 ? "" : "s")"
         guard total.calls > 0 else { return "This month: no files yet." }
         let cost = claudeLedger.estimatedCost(of: now)
+        // A few files' worth would round to "about $0.00".
+        let dollars = cost.dollars < 0.005 ? "less than $0.01"
+            : "about \(cost.dollars.formatted(.currency(code: "USD").precision(.fractionLength(2))))"
         if cost.isComplete {
-            return "This month: \(files), about \(cost.dollars.formatted(.currency(code: "USD").precision(.fractionLength(2))))."
+            return "This month: \(files), \(dollars)."
         }
         if cost.dollars > 0 {
-            return "This month: \(files), about \(cost.dollars.formatted(.currency(code: "USD").precision(.fractionLength(2)))), not counting models EchoNyla has no price for."
+            return "This month: \(files), \(dollars), not counting models EchoNyla has no price for."
         }
         return "This month: \(files) (EchoNyla has no price for this model)."
     }
