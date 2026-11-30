@@ -123,4 +123,25 @@ final class FileMoveTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: newFolder.appendingPathComponent("keep.txt").path))
     }
+
+    /// Moved, then renamed, then only the name put back: the move's Undo must look for the file under
+    /// its old name. The receipt that still names the new name would take whatever file got it since.
+    func testUndoOfAMoveAfterItsNameWasPutBack() throws {
+        let box = try makeSandbox()
+        let original = box.source.appendingPathComponent("scan.pdf")
+        try Data("mine".utf8).write(to: original)
+        let mover = FileMoveService()
+        let move = try mover.move(original, to: box.destination)
+        let rename = try mover.rename(move.movedURL, to: "Tax return.pdf")
+        let moveAfterRename = FileMoveReceipt(originalURL: move.originalURL, movedURL: rename.movedURL)
+        try mover.undo(rename)
+        // Another file gets the new name.
+        try Data("someone else's".utf8).write(to: rename.movedURL)
+
+        // What the app keeps after the name is put back (AppModel.followNamePutBack).
+        let followed = FileMoveReceipt(originalURL: moveAfterRename.originalURL, movedURL: rename.originalURL)
+        try mover.undo(followed)
+        XCTAssertEqual(try Data(contentsOf: original), Data("mine".utf8))
+        XCTAssertEqual(try Data(contentsOf: rename.movedURL), Data("someone else's".utf8), "the other file stays")
+    }
 }

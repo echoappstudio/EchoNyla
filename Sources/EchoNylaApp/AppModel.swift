@@ -923,6 +923,9 @@ final class AppModel {
     @discardableResult
     private func renameInPlace(_ url: URL, to name: String, automatic: Bool, runID: UUID? = nil, runTitle: String? = nil,
                                provenance: AnswerProvenance? = nil) -> URL? {
+        // By itself only while the file is still there and not protected: the model's answer can
+        // take seconds, and its folder may have joined Never Touch (or become a project) meanwhile.
+        if automatic, !fileManager.fileExists(atPath: url.path) || isProtected(url, isFolder: false) { return nil }
         do {
             let receipt = try withAccess(to: url.deletingLastPathComponent()) { try mover.rename(url, to: name) }
             handledPaths.insert(receipt.movedURL.path)
@@ -942,7 +945,7 @@ final class AppModel {
     private func enrichAfterMove(_ entryID: UUID, url: URL, destinationID: String) async {
         // It may wait its turn for a while: skip a file that has since moved, changed or been put back.
         guard let index = activity.firstIndex(where: { $0.id == entryID }), !activity[index].isUndone,
-              activity[index].filePath == url.path, let before = reviewKey(url) else { return }
+              activity[index].filePath == url.path, !isProtected(url, isFolder: false), let before = reviewKey(url) else { return }
         _ = index
         let facts = await FileInspector.facts(for: url, readContents: readContents)
         guard let judged = await judge(url, facts: facts) else { return }
@@ -976,10 +979,27 @@ final class AppModel {
             handledPaths.insert(receipt.originalURL.path)
             markUndone(receipts: [receipt])
             if lastMove?.moves == [receipt] { saveLastMove(nil) }
+            if entry.kind == .renamed { followNamePutBack(receipt) }
             statusMessage = entry.kind == .renamed ? "Name put back." : "Moved \(entry.fileName) back."
         } catch {
             userError = "Could not undo that: \(error.localizedDescription)"
         }
+    }
+
+    /// A name put back on its own after the file was moved and renamed: the move's Undo (and Undo
+    /// Last Move) now finds the file under its old name, instead of failing or taking another file
+    /// that got the new name since.
+    private func followNamePutBack(_ rename: FileMoveReceipt) {
+        var changed = false
+        for index in activity.indices where activity[index].kind != .renamed && !activity[index].isUndone {
+            guard let move = activity[index].receipt, move.movedURL == rename.movedURL else { continue }
+            let updated = FileMoveReceipt(originalURL: move.originalURL, movedURL: rename.originalURL)
+            activity[index].receipt = updated
+            activity[index].filePath = rename.originalURL.path
+            if lastMove?.moves == [move] { saveLastMove(MoveBatchReceipt(moves: [updated])) }
+            changed = true
+        }
+        if changed { persist(activity, key: Keys.activity) }
     }
 
     func markUndone(receipts: [FileMoveReceipt]) {
@@ -1497,6 +1517,8 @@ final class AppModel {
                     stoppedBecause = aiUnavailableReason ?? "No AI model can answer right now."
                     break
                 }
+                // It may have joined Never Touch (or become a project) since the list was made.
+                if isProtected(file, isFolder: false) { continue }
                 folderCheckProgress = "Checking \(folder.name): \(number + 1) of \(files.count)…"
                 let prepared = await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil)
                 guard !Task.isCancelled, let judged = await judge(file, prepared: prepared, currentFolderName: folder.name) else { continue }
@@ -1885,6 +1907,11 @@ final class AppModel {
         // Claude paused (out of credits, offline) on a Mac without Apple Intelligence: pause the run
         // with this file still waiting, rather than list every file left as unreadable.
         guard aiReady else { return false }
+        // Its folder may have joined Never Touch (or become a project) since the scan: never read it.
+        if isProtected(file, isFolder: false) {
+            reorganizeProtected += 1
+            return true
+        }
         if reorganizeSameSize.contains(file.path) {
             let path = file.path
             if let print = await Task.detached(priority: .utility, operation: { Self.fingerprint(path) }).value {
@@ -1986,7 +2013,8 @@ final class AppModel {
     /// Puts an exact copy in the Trash as part of the run, so Undo All brings it back. Checked byte
     /// for byte against the file that's kept, right before.
     private func reorganizeTrash(_ copy: URL, keeping keep: URL) -> Bool {
-        guard fileManager.fileExists(atPath: copy.path), fileManager.fileExists(atPath: keep.path), ExactCopy.same(keep, copy) else { return false }
+        guard fileManager.fileExists(atPath: copy.path), fileManager.fileExists(atPath: keep.path), !isProtected(copy, isFolder: false),
+              ExactCopy.same(keep, copy) else { return false }
         var result: NSURL?
         appMovedPaths.insert(copy.path)
         guard (try? withAccess(to: copy.deletingLastPathComponent(), { try fileManager.trashItem(at: copy, resultingItemURL: &result) })) != nil,
@@ -2666,6 +2694,8 @@ final class AppModel {
         var factsByPath: [String: FileFacts] = [:]
         for (number, row) in candidates.enumerated() {
             guard cleanupReviewRun == run else { return }
+            // Its folder may have joined Never Touch (or become a project) since the list was made.
+            if isProtected(row.url, isFolder: false) { continue }
             cleanupProgress = "\(modelName) is looking at \(number + 1) of \(candidates.count)…"
             let facts = await FileInspector.facts(for: row.url, readContents: readContents)
             factsByPath[row.id] = facts
@@ -2694,7 +2724,7 @@ final class AppModel {
     }
 
     private func groupWithAI(factsByPath: [String: FileFacts], folder: URL, run: Int) async {
-        let unassigned = cleanupRows.filter { !$0.hasTarget }.map(\.url)
+        let unassigned = cleanupRows.filter { !$0.hasTarget }.map(\.url).filter { !isProtected($0, isFolder: false) }
         guard unassigned.count >= aiGroupMinimum, cleanupReviewRun == run, cleanupFolder == folder else {
             refreshFolderGroups()
             return
