@@ -2175,7 +2175,10 @@ final class AppModel {
         if reorganizeRun == nil || reorganizeRun?.isUndone == true { reorganizeRun = ReorganizeRun() }
         reorganizeRun?.changes.append(receipt)
         if trashed {
-            reorganizeRun?.trashed = (reorganizeRun?.trashed ?? 0) + 1
+            // Read first: `run?.trashed = run?.trashed ...` reads the run while it's being changed,
+            // and Swift stops the app for that (every Deep Reorganize that put a copy in the Trash).
+            let trashedSoFar = reorganizeRun?.trashed ?? 0
+            reorganizeRun?.trashed = trashedSoFar + 1
         } else if renamed {
             reorganizeRun?.renamed += 1
         } else {
