@@ -1004,7 +1004,7 @@ struct NeverTouchCard: View {
     var body: some View {
         GroupBox("Never Touch") {
             VStack(alignment: .leading, spacing: 8) {
-                Caption("Nothing in these folders is renamed or moved by itself, and their files are never sent to Anthropic. Project folders (with .git, .obsidian, Package.swift and the like) are protected too.")
+                Caption("Nothing in these folders is renamed or moved by itself, and their files are never sent to Anthropic. Project folders are protected too: code (with .git, package.json and the like), Python setups, websites and saved course pages.")
                 if model.neverTouch.folders.isEmpty {
                     Caption("No folders on your list yet.")
                 }
@@ -1232,9 +1232,9 @@ struct SettingsTab: View {
                         }
                     }
                     SettingToggle("Rename files it's sure about by itself (with Undo)", isOn: $model.autoRename)
-                    Caption("Only files whose old name said nothing, like IMG_4821 or Untitled 3, and only when most of the new name comes from what's in the file. Turn both of these off and EchoNyla only suggests: nothing is moved or renamed until you approve it.")
+                    Caption("Only files whose old name said nothing, like IMG_4821 or Untitled 3, and only when most of the new name comes from what's in the file. Code, settings, fonts and READMEs keep their names, since other programs look for them by name. Turn both of these off and EchoNyla only suggests: nothing is moved or renamed until you approve it.")
                     SettingToggle("Deep Reorganize: move exact copies to Trash by themselves", isOn: $model.trashExactCopies)
-                    Caption("Only files whose every byte is the same as another file in the run. The one with the clearest name (or the oldest) stays, and Undo All brings the copies back. Nowhere else does EchoNyla put files in the Trash by itself.")
+                    Caption("Only a leftover copy next to the one it keeps, like “photo 2.jpg” beside “photo.jpg”, and only when every byte matches. Copies in other folders are listed for you instead. Undo All brings the copies back. Nowhere else does EchoNyla put files in the Trash by itself.")
                     SettingToggle("Show a notification for each automatic move or suggestion", isOn: $model.notificationsEnabled)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

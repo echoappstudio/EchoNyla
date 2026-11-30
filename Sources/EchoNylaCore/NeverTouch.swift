@@ -194,7 +194,20 @@ public struct NeverTouchSettings: Codable, Equatable, Sendable {
 public final class NeverTouch: @unchecked Sendable {
     /// Names that make the folder holding them a project. `.git` may be a folder or, in worktrees
     /// and submodules, a file.
-    public static let markerNames = [".git", ".obsidian", "AGENTS.md", "CLAUDE.md", "Package.swift", "package.json"]
+    /// Also code projects in other languages, Python environments (`pyvenv.cfg`, `conda-meta`),
+    /// and saved course pages (`imsmanifest.xml`, `_assets`): their files only work by their exact names.
+    public static let markerNames = [".git", ".obsidian", "AGENTS.md", "CLAUDE.md", "Package.swift", "package.json",
+                                     "pyvenv.cfg", "conda-meta", "node_modules", "pnpm-workspace.yaml", "pnpm-lock.yaml",
+                                     "package-lock.json", "yarn.lock", "deno.json", "tsconfig.json", "requirements.txt",
+                                     "pyproject.toml", "setup.py", "Pipfile", "Cargo.toml", "go.mod", "Gemfile",
+                                     "composer.json", "pom.xml", "build.gradle", "CMakeLists.txt", "Makefile", "Podfile",
+                                     "imsmanifest.xml", "_assets"]
+    /// A website: a page, stylesheet or script next to one of these folders.
+    public static let webFolderNames: Set<String> = ["assets", "css", "fonts", "img", "images", "js", "scripts", "static",
+                                                     "styles", "webfonts"]
+    static let webFileExtensions: Set<String> = ["css", "htm", "html", "js"]
+    /// What a website folder shows in the UI ("has web page files").
+    public static let webMarker = "web page files"
     /// Endings that do the same (Xcode projects and workspaces).
     public static let markerSuffixes = [".xcodeproj", ".xcworkspace"]
     /// Folders in your home folder that are never protected automatically.
@@ -368,7 +381,44 @@ public final class NeverTouch: @unchecked Sendable {
         for suffix in markerSuffixes {
             if names.contains(where: { $0.lowercased().hasSuffix(suffix) && $0.count > suffix.count }) { return suffix }
         }
+        // A website: index.html, styles.css or a page renamed long ago, next to its css, fonts or images folder.
+        let hasWebFile = names.contains { webFileExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
+        if hasWebFile, names.contains(where: { name in
+            guard webFolderNames.contains(name.lowercased()) else { return false }
+            var directory: ObjCBool = false
+            return fileManager.fileExists(atPath: folder + "/" + name, isDirectory: &directory) && directory.boolValue
+        }) {
+            return webMarker
+        }
         return nil
+    }
+}
+
+// MARK: - Names that must stay
+
+/// Files that programs find by their exact name: code, settings, styles, fonts, and READMEs and
+/// licenses. A new name never helps you find them and can break whatever uses them, so they're
+/// never renamed by itself or offered a new name (you can still rename one yourself).
+public enum KeepsItsName {
+    static let extensions: Set<String> = [
+        "a", "astro", "bash", "bat", "c", "cc", "cfg", "cjs", "class", "conf", "cpp", "cs", "css", "cts", "dylib", "env",
+        "eot", "go", "gradle", "h", "hpp", "ini", "jar", "java", "js", "json", "json5", "jsonc", "jsx", "kt", "kts", "less",
+        "lock", "lua", "m", "map", "mjs", "mm", "mts", "o", "otf", "php", "pl", "plist", "properties", "ps1", "py", "pyc",
+        "pyd", "pyi", "pyo", "rb", "rs", "sass", "scss", "sh", "so", "svelte", "swift", "toml", "ts", "tsx", "ttf", "vue",
+        "wasm", "whl", "woff", "woff2", "xcconfig", "xml", "yaml", "yml", "zsh",
+    ]
+    /// Names (without the ending) that stay, whatever the ending: README.md, LICENSE, index.html…
+    static let stems: Set<String> = [
+        "agents", "authors", "changelog", "claude", "code_of_conduct", "contributing", "contributors", "copying",
+        "dockerfile", "gemfile", "index", "license", "licence", "makefile", "notice", "podfile", "procfile", "rakefile",
+        "readme", "security",
+    ]
+
+    public static func applies(to fileName: String) -> Bool {
+        let name = fileName as NSString
+        if extensions.contains(name.pathExtension.lowercased()) { return true }
+        let stem = name.deletingPathExtension.lowercased()
+        return stems.contains(stem) || stems.contains { stem.hasPrefix($0 + "-") || stem.hasPrefix($0 + "_") }
     }
 }
 

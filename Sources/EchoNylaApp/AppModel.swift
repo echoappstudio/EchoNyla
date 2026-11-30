@@ -970,7 +970,8 @@ final class AppModel {
                                provenance: AnswerProvenance? = nil) -> URL? {
         // By itself only while the file is still there and not protected: the model's answer can
         // take seconds, and its folder may have joined Never Touch (or become a project) meanwhile.
-        if automatic, !fileManager.fileExists(atPath: url.path) || isProtected(url, isFolder: false) { return nil }
+        if automatic, !fileManager.fileExists(atPath: url.path) || isProtected(url, isFolder: false)
+            || KeepsItsName.applies(to: url.lastPathComponent) { return nil }
         do {
             let receipt = try withAccess(to: url.deletingLastPathComponent()) { try mover.rename(url, to: name) }
             handledPaths.insert(receipt.movedURL.path)
@@ -1131,6 +1132,8 @@ final class AppModel {
     func applyProposedName(_ entryID: UUID, automatic: Bool = false) -> Bool {
         guard let index = activity.firstIndex(where: { $0.id == entryID }), let name = activity[index].proposedName else { return false }
         let url = URL(fileURLWithPath: activity[index].filePath)
+        // A name suggested before 3.7.2 for code, a font or a README isn't applied by itself.
+        if automatic, KeepsItsName.applies(to: url.lastPathComponent) { return false }
         // A folder may have joined Never Touch (or become a project) since the name was suggested.
         if let reason = protection(for: url, isFolder: false) {
             activity[index].proposedName = nil
@@ -2155,7 +2158,7 @@ final class AppModel {
     }
 
     private func reorganizeRename(_ file: URL, to name: String) -> URL? {
-        guard !isProtected(file, isFolder: false) else { return nil }
+        guard !isProtected(file, isFolder: false), !KeepsItsName.applies(to: file.lastPathComponent) else { return nil }
         guard let receipt = try? withAccess(to: file.deletingLastPathComponent(), { try mover.rename(file, to: name) }) else { return nil }
         recordReorganize(receipt, renamed: true)
         return receipt.movedURL
@@ -2231,12 +2234,28 @@ final class AppModel {
             }
         }.value
         if trashExactCopies {
+            // Only a leftover copy beside the one kept ("photo 2.jpg" next to "photo.jpg") goes by
+            // itself. A copy in another folder may be needed there (a website's own fonts, a set of
+            // icons), so it waits for you, unchecked.
+            // Names are compared as they were when the run started: "photo 2.jpg" may have been
+            // given a clear name by now, and it's still a leftover of "photo.jpg".
+            let startedAs = Dictionary(reorganizeLocations.map { ($0.value.path, $0.key) }, uniquingKeysWith: { first, _ in first })
             var gone: Set<String> = []
+            var waiting: [ReorganizeDuplicate] = []
             for group in found {
-                for copy in group.copies where reorganizeTrash(copy, keeping: group.keep) { gone.insert(copy.path) }
+                var left: [URL] = []
+                for copy in group.copies {
+                    if DuplicateFinder.isLeftoverCopy(startedAs[copy.path] ?? copy.path, of: startedAs[group.keep.path] ?? group.keep.path),
+                       reorganizeTrash(copy, keeping: group.keep) {
+                        gone.insert(copy.path)
+                    } else if fileManager.fileExists(atPath: copy.path) {
+                        left.append(copy)
+                    }
+                }
+                if !left.isEmpty { waiting.append(ReorganizeDuplicate(keep: group.keep, copies: left)) }
             }
             reorganizeItems.removeAll { gone.contains($0.id) }
-            reorganizeDuplicates = []
+            reorganizeDuplicates = waiting
         } else {
             reorganizeDuplicates = found.map { ReorganizeDuplicate(keep: $0.keep, copies: $0.copies) }
         }

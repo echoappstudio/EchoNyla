@@ -175,7 +175,9 @@ public enum ModelDecisionCheck {
         } else {
             reason = "No folder fits this file."
         }
+        // Code, settings, fonts, READMEs: programs find these by name, so no new name is offered.
         let proposedName = answer.nameConfidence >= bar.nameShown && !TextTools.hasNumberMask(answer.name)
+            && !KeepsItsName.applies(to: facts.fileName)
             ? SmartName.make(title: title, original: facts.fileName, kind: facts.kind, captured: captured ?? facts.modified,
                              text: facts.text, calendar: calendar)
             : nil

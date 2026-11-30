@@ -271,6 +271,18 @@ final class ClaudeResponseTests: XCTestCase {
         XCTAssertEqual(checked.namedFolderID, "b")
     }
 
+    func testCodeAndSettingsFilesAreNeverOfferedANewName() {
+        let answer = ModelAnswer(whatItIs: "The settings for a web app", name: "Cobalt setup", nameConfidence: 100,
+                                 folder: "", folderConfidence: 0)
+        let package = ModelDecisionCheck.check(answer, facts: FileFacts(fileName: "package.json", text: "cobalt setup"),
+                                               destinations: [], locked: [])
+        XCTAssertNil(package.decision.proposedName)
+        XCTAssertFalse(package.renamesByItself)
+        let scan = ModelDecisionCheck.check(answer, facts: FileFacts(fileName: "scan0001.pdf", text: "cobalt setup"),
+                                            destinations: [], locked: [])
+        XCTAssertNotNil(scan.decision.proposedName, "a document still gets one")
+    }
+
     func testRefusalCutOffAndBadJSON() throws {
         XCTAssertThrowsError(try ClaudeReply.parse(Data(ClaudeFixtures.message(text: "", stopReason: "refusal").utf8), requestedModel: "m")) {
             XCTAssertEqual(($0 as? ClaudeReplyFailure)?.failure.kind, .refused)

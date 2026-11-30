@@ -178,6 +178,21 @@ public enum DuplicateFinder {
         }
     }
 
+    /// A copy that's only a leftover of `keep`: in the same folder, with the same ending, and the
+    /// same name apart from a copy mark or numbers ("IMG_9615 2.HEIC", "Report (1).pdf",
+    /// "8Brand.zip"). Copies elsewhere, or with a name of their own, may be needed where they are.
+    public static func isLeftoverCopy(_ copy: String, of keep: String) -> Bool {
+        let copyURL = URL(fileURLWithPath: copy), keepURL = URL(fileURLWithPath: keep)
+        guard copyURL.deletingLastPathComponent().standardizedFileURL.path.lowercased()
+                == keepURL.deletingLastPathComponent().standardizedFileURL.path.lowercased(),
+              copyURL.pathExtension.lowercased() == keepURL.pathExtension.lowercased() else { return false }
+        func letters(_ name: String) -> String {
+            String((NameQuality.withoutCopyMark(name) as NSString).deletingPathExtension.filter(\.isLetter))
+        }
+        let copyLetters = letters(copyURL.lastPathComponent)
+        return !copyLetters.isEmpty && copyLetters == letters(keepURL.lastPathComponent)
+    }
+
     private static func rank(_ path: String, modified: [String: Date]) -> (Int, Int, Date) {
         let name = URL(fileURLWithPath: path).lastPathComponent
         let saysNothing = NameQuality.isUnhelpful(name) ? 1 : 0

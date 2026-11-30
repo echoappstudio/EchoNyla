@@ -53,6 +53,19 @@ final class ReorganizeTests: XCTestCase {
                        "/b/Lease.pdf")
     }
 
+    func testOnlyALeftoverCopyBesideTheKeptFileGoesByItself() {
+        XCTAssertTrue(DuplicateFinder.isLeftoverCopy("/D/IMG_9615 2.HEIC", of: "/D/IMG_9615.HEIC"))
+        XCTAssertTrue(DuplicateFinder.isLeftoverCopy("/D/Report (1).pdf", of: "/D/report.pdf"))
+        XCTAssertTrue(DuplicateFinder.isLeftoverCopy("/D/8Echo-App-Studio-brand.zip", of: "/D/Echo-App-Studio-brand.zip"))
+        // Another folder: each course page needs its own stylesheet, each website its own fonts.
+        XCTAssertFalse(DuplicateFinder.isLeftoverCopy("/D/Job Analysis/_assets/css/bootstrap.min.css",
+                                                      of: "/D/Selection Process/_assets/css/bootstrap.min.css"))
+        // Same folder, but a name of its own: an icon set's file-doc.png and file-docx.png.
+        XCTAssertFalse(DuplicateFinder.isLeftoverCopy("/D/icons/file-docx.png", of: "/D/icons/file-doc.png"))
+        XCTAssertFalse(DuplicateFinder.isLeftoverCopy("/D/icons/2.png", of: "/D/icons/1.png"), "no letters to compare")
+        XCTAssertFalse(DuplicateFinder.isLeftoverCopy("/D/photo.jpeg", of: "/D/photo.jpg"))
+    }
+
     func testFilesAlreadyLookedAtAreRememberedUntilTheyChange() throws {
         let day = Date(timeIntervalSince1970: 1_793_000_000)
         var reviewed = ReviewedFiles()
