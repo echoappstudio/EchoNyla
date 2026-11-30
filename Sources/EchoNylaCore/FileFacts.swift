@@ -101,12 +101,14 @@ public struct FileFacts: Equatable, Sendable {
         if !imageLabels.isEmpty { lines.append("The image shows: \(TextTools.promptLine(imageLabels.joined(separator: ", ")))") }
         if !names.isEmpty { lines.append("Names in it: \(TextTools.redactLongNumbers(TextTools.promptLine(names.joined(separator: ", "))))") }
         if let language { lines.append("Language: \(language)") }
-        let cleanText = TextTools.collapseWhitespace(text)
+        // Invisible marks go first: a zero-width space or soft hyphen between digit groups would
+        // otherwise split a card number into short pieces that each stay.
+        let cleanText = TextTools.promptLine(text)
         if !cleanText.isEmpty {
             // Numbers are hidden before the text is cut, so a card number at the cut can't keep half its digits.
             lines.append("Text inside the file (start): \(String(TextTools.redactLongNumbers(cleanText).prefix(textLimit)))")
         }
-        let cleanSpeech = TextTools.collapseWhitespace(speech)
+        let cleanSpeech = TextTools.promptLine(speech)
         if !cleanSpeech.isEmpty {
             lines.append("Spoken in the first minute: \(String(TextTools.redactLongNumbers(cleanSpeech).prefix(textLimit)))")
         }
@@ -155,6 +157,8 @@ public enum TextTools {
             // The whole number: digit groups joined by at most three separators in a row.
             var cursor = index, end = index, digits = 0, run = 0, longestRun = 0
             var groups: [Int] = []
+            // The separators before the current group: "." before two digits is an amount's cents.
+            var before: [Character] = []
             while cursor < characters.count {
                 if isDigit(characters[cursor]) {
                     digits += 1
@@ -173,6 +177,8 @@ public enum TextTools {
                 // amounts ("12.50 3.25 8.99") is separate numbers.
                 let between = Array(characters[cursor..<gap])
                 if between.allSatisfy({ spaces.contains($0) }) {
+                    // "12.50 125.00": a space after cents ends the amount.
+                    guard !(run == 2 && before == ["."]) else { break }
                     var next = gap
                     while next < characters.count, isDigit(characters[next]) { next += 1 }
                     let following = next - gap
@@ -182,6 +188,7 @@ public enum TextTools {
                     guard between.count == 3, spaces.contains(between[0]), dashes.contains(between[1]), spaces.contains(between[2]) else { break }
                 }
                 run = 0
+                before = between
                 cursor = gap
             }
             // Dates, years and short counts ("2026-11-29 3 items", "2019 2020 2021", "5 10 15 20")

@@ -149,7 +149,9 @@ public enum GroupCheck {
     }
 
     public static func validFolderName(_ value: String) -> String? {
-        let name = TextTools.collapseWhitespace(TextTools.removingInvisibles(value)).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        // The model sees long numbers as "#####" and sometimes copies them into a name.
+        let name = TextTools.collapseWhitespace(TextTools.removeNumberMasks(TextTools.removingInvisibles(value)))
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
         guard (2...40).contains(name.count), name != ".", name != "..", name.filter(\.isLetter).count >= 2,
               !name.contains("/"), !name.contains("\\"), !name.contains(":"), !TextTools.looksLikeBundle(name) else { return nil }
         return name

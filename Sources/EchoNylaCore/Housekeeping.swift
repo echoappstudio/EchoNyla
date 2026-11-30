@@ -160,10 +160,11 @@ public enum SetupSuggestions {
     /// A drafted note made safe to show: one line, no quotes, at most 120 characters, ending without
     /// a full stop. Nil when nothing useful is left.
     public static func cleanNote(_ text: String) -> String? {
-        var line = TextTools.collapseWhitespace(text)
+        // No invisible marks, and no "#####" the model copied from a hidden number.
+        var line = TextTools.promptLine(TextTools.removeNumberMasks(text))
             .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”‘’ ").union(.whitespacesAndNewlines))
         if line.lowercased().hasPrefix("note:") { line = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
-        while line.hasSuffix(".") { line.removeLast() }
+        while line.hasSuffix(".") { line = String(line.dropLast()).trimmingCharacters(in: .whitespaces) }
         guard line.count >= 3, line.lowercased() != "none", line.lowercased() != "unknown" else { return nil }
         return line.count > 120 ? String(line.prefix(120)).trimmingCharacters(in: .whitespaces) : line
     }

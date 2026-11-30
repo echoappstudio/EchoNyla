@@ -161,6 +161,24 @@ final class IntelligenceTests: XCTestCase {
         XCTAssertNil(GroupCheck.validFolderName("\u{3164}\u{3164}\u{3164}"))
     }
 
+    func testInvisibleMarksCantSplitANumberAndMasksDontReachNames() {
+        // A zero-width space, word joiner or soft hyphen between groups used to leave each group visible.
+        for mark in ["\u{200B}", "\u{2060}", "\u{00AD}", "\u{FEFF}"] {
+            let card = ["4111", "1111", "1111", "1111"].joined(separator: mark)
+            let prompt = FileFacts(fileName: "a.pdf", text: "Card \(card)", speech: "Card \(card)").promptText()
+            XCTAssertFalse(prompt.contains("4111"), "split by \(mark.unicodeScalars.first!.value)")
+        }
+        // A column of prices stays readable, whatever the sizes.
+        XCTAssertEqual(TextTools.redactLongNumbers("Subtotal 12.50 125.00 Tax 9.38"), "Subtotal 12.50 125.00 Tax 9.38")
+        XCTAssertEqual(TextTools.redactLongNumbers("12.50 13.25 18.99 20.00"), "12.50 13.25 18.99 20.00")
+        XCTAssertEqual(TextTools.redactLongNumbers("Card 4111 1111 1111 1111, 12.50"), "Card ################, 12.50")
+        // "#####" copied back from the prompt doesn't end up in a folder name or a note.
+        XCTAssertEqual(GroupCheck.validFolderName("Case ######### papers"), "Case papers")
+        XCTAssertNil(GroupCheck.validFolderName("##########"))
+        XCTAssertEqual(SetupSuggestions.cleanNote("Statements for account ##########."), "Statements for account")
+        XCTAssertEqual(SetupSuggestions.cleanNote("Bills\u{202E}fdp.exe"), "Billsfdp.exe")
+    }
+
     func testDownloadSourceHosts() throws {
         XCTAssertEqual(DownloadSource.hosts(fromWhereFroms: ["https://www.chase.com/statements?id=1", "https://chase.com/", "ftp://x.org/a",
                                                              "not a url", "http://Docs.Example.org/a"]),
