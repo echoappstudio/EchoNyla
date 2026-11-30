@@ -291,6 +291,8 @@ final class AppModel {
     @ObservationIgnored private var cleanupReview: Task<Void, Never>?
     @ObservationIgnored private var cleanupReviewRun = 0
     @ObservationIgnored private var folderCheckTask: Task<Void, Never>?
+    /// Which Folder Check is current, so a stopped one still finishing its file can't clear the next one.
+    @ObservationIgnored private var folderCheckRun = UUID()
     @ObservationIgnored private var folderLearnQueue: [String] = []
     @ObservationIgnored private var folderLearnTask: Task<Void, Never>?
     @ObservationIgnored private var reorganizeQueue: [URL] = []
@@ -674,7 +676,8 @@ final class AppModel {
         folderLearnProgress = "Writing a note for \(folder.name)…"
         let prompt = FolderProfile.notePrompt(folderName: folder.name, descriptions: descriptions)
         let reply = await askFolderNote(prompt, learned: true)?.value
-        guard let index = favoriteFolders.firstIndex(where: { $0.id == id }) else { return }
+        // Stopped while the note was being written: nothing is saved.
+        guard !Task.isCancelled, let index = favoriteFolders.firstIndex(where: { $0.id == id }) else { return }
         favoriteFolders[index].learnedWords = FolderProfile.words(samples: samples)
         favoriteFolders[index].learnedAt = Date()
         favoriteFolders[index].learnedFrom = descriptions.count
@@ -1473,6 +1476,7 @@ final class AppModel {
     func checkAllFolders() { startFolderCheck(ids: checkableFolders.map(\.id)) }
 
     func cancelFolderCheck() {
+        folderCheckRun = UUID()
         folderCheckTask?.cancel()
         folderCheckTask = nil
         folderCheckProgress = nil
@@ -1481,13 +1485,15 @@ final class AppModel {
     private func startFolderCheck(ids: [String]) {
         guard folderCheckTask == nil, aiReady, !ids.isEmpty else { return }
         folderCheckFindings = []
-        folderCheckTask = Task { await runFolderCheck(ids: ids) }
+        let run = UUID()
+        folderCheckRun = run
+        folderCheckTask = Task { await runFolderCheck(ids: ids, run: run) }
     }
 
     /// Looks at every file in each folder (up to 60, newest first). Files that clearly belong in
     /// another folder move there by themselves; files with unhelpful names get a sure new name;
     /// files it isn't sure about are listed for you. Everything is one batch with Undo All.
-    private func runFolderCheck(ids: [String]) async {
+    private func runFolderCheck(ids: [String], run: UUID) async {
         let runID = UUID()
         let title = ids.count == 1 ? "Checked \(destinationName(for: ids[0]) ?? "a folder")" : "Checked your folders"
         var moved = 0
@@ -1553,9 +1559,14 @@ final class AppModel {
             }
             if Task.isCancelled { break }
         }
-        folderCheckProgress = nil
-        folderCheckTask = nil
         saveReviewedFiles()
+        if folderCheckRun == run {
+            folderCheckProgress = nil
+            folderCheckTask = nil
+        } else if folderCheckTask != nil {
+            // Stopped, and a new check already started: its progress, task and status line stay.
+            return
+        }
         var parts = ["\(title): moved \(moved), renamed \(renamed)"]
         if !folderCheckFindings.isEmpty { parts.append("\(folderCheckFindings.count) to look at in Folders & Rules") }
         if protectedSkipped > 0 { parts.append("skipped \(Self.count(protectedSkipped, "protected folder"))") }
@@ -1912,6 +1923,7 @@ final class AppModel {
             reorganizeProtected += 1
             return true
         }
+        var newPrint: String?
         if reorganizeSameSize.contains(file.path) {
             let path = file.path
             if let print = await Task.detached(priority: .utility, operation: { Self.fingerprint(path) }).value {
@@ -1922,9 +1934,17 @@ final class AppModel {
                     return true
                 }
                 reorganizeFingerprints[print] = file.lastPathComponent
+                newPrint = print
             }
         }
         guard let judged = await judge(file, prepared: prepared) else {
+            // The call that found Claude paused (and no Apple Intelligence to step in): this file
+            // wasn't looked at, so it waits for Resume instead of being listed as unreadable. Its
+            // fingerprint goes too, or on Resume it would count as a copy of itself.
+            if !aiReady {
+                if let newPrint { reorganizeFingerprints[newPrint] = nil }
+                return false
+            }
             reorganizeItems.append(ReorganizeItem(url: file, summary: "", reason: "\(modelName) couldn't read this file.", groupText: ""))
             return true
         }
@@ -2789,6 +2809,8 @@ final class AppModel {
                 request = understood.request
                 searchedBy = understood.by
             }
+            // A newer search replaced this one while the model was answering (Claude can take a while).
+            guard run == searchRun else { return }
             guard let query = SpotlightQuery.make(request) else {
                 isSearching = false
                 searchResults = []

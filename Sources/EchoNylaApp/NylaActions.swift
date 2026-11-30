@@ -26,6 +26,12 @@ enum NylaActions {
         return urls
     }
 
+    /// Why nothing can be sorted: no favorites yet, or every one is inside a Never Touch folder.
+    static func noDestinationsText(_ model: AppModel) -> String {
+        model.favoriteFolders.isEmpty ? "Add a favorite folder in EchoNyla first (Folders & Rules)."
+            : "Your favorite folders are all inside Never Touch folders, so nothing can be sorted into them. See Folders & Rules."
+    }
+
     /// Opens the main window on a page.
     static func show(_ tab: MainTab) {
         NSApp.activate()
@@ -66,7 +72,7 @@ struct SortFilesIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Int> {
         let model = AppModel.shared
-        guard !model.destinations.isEmpty else { throw NylaActionError("Add a favorite folder in EchoNyla first (Folders & Rules).") }
+        guard !model.destinations.isEmpty else { throw NylaActionError(NylaActions.noDestinationsText(model)) }
         let urls = try NylaActions.places(of: files)
         let count = model.sortInBackground(urls, title: "Sorted \(urls.count) file\(urls.count == 1 ? "" : "s") from Shortcuts")
         return .result(value: count)
@@ -165,7 +171,7 @@ final class NylaServices: NSObject {
     @objc func sortFiles(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         let model = AppModel.shared
         guard !model.destinations.isEmpty else {
-            error.pointee = "Add a favorite folder in EchoNyla first (Folders & Rules)." as NSString
+            error.pointee = NylaActions.noDestinationsText(model) as NSString
             NylaActions.show(.folders)
             return
         }
