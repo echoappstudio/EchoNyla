@@ -582,6 +582,78 @@ final class ClaudeRouterTests: XCTestCase {
         XCTAssertEqual(pause?.until, clock.now.addingTimeInterval(3600), "the out-of-credits pause stays")
     }
 
+    func testATestCallFromBeforeTryAgainDoesntBlockTheNextTest() async throws {
+        let (router, transport, _, clock) = await makeHeldRouter()
+        let input = self.input
+        async let first = router.answer(input)
+        try await transport.waitUntil(1)
+        transport.answer(0, with: .failure(.notConnectedToInternet))
+        _ = try await first
+        clock.advance(601)
+        // A slow test call goes out, then the person taps Try Again.
+        let staleTest = Task { try await router.answer(input) }
+        try await transport.waitUntil(1)
+        await router.tryAgainNow()
+        let ordinary = Task { try await router.answer(input) }
+        try await transport.waitUntil(2)
+        transport.answer(1, with: overloaded)
+        _ = try await ordinary.value
+        clock.advance(121)
+        // The overloaded pause is over: the next file is its test, even with the old test still out.
+        let newTest = Task { try await router.answer(input) }
+        try await transport.waitUntil(2)
+        transport.answer(1, with: good)
+        let tested = try await newTest.value
+        XCTAssertEqual(tested.provenance.provider, .claude)
+        var pause = await router.pause
+        XCTAssertNil(pause)
+        transport.answer(0, with: .failure(.timedOut))
+        _ = try await staleTest.value
+        pause = await router.pause
+        XCTAssertNil(pause)
+    }
+
+    func testANewModelFromARefreshEndsAModelGonePause() async throws {
+        let gone = FakeClaudeTransport.Reply.http(status: 404, body: ClaudeFixtures.error("not_found_error", "model: claude-haiku-5-5"), headers: [:])
+        let (router, transport, _, _) = await makeRouter([gone])
+        _ = try await router.answer(input)
+        var status = await router.status
+        XCTAssertEqual(status, .paused(.modelMissing, until: nil))
+        // Refresh Models: the retired model is gone from the list and Latest Haiku is another model.
+        let newer = ClaudeModelInfo(id: "claude-haiku-6", displayName: "Claude Haiku 6", createdAt: "2026-11-25T00:00:00Z", line: "haiku",
+                                    capabilities: ClaudeFixtures.model("claude-haiku-5-5").capabilities)
+        let models = [newer] + ClaudeFixtures.models.filter { $0.id != "claude-haiku-5-5" }
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: models)
+        status = await router.status
+        XCTAssertEqual(status, .on(model: newer, effort: .low))
+        transport.enqueue(good)
+        let answer = try await router.answer(input)
+        XCTAssertEqual(answer.provenance.provider, .claude)
+    }
+
+    func testARefreshWithTheSameModelKeepsTheModelGonePause() async throws {
+        let gone = FakeClaudeTransport.Reply.http(status: 404, body: ClaudeFixtures.error("not_found_error", "model: claude-haiku-5-5"), headers: [:])
+        let (router, _, _, _) = await makeRouter([gone])
+        _ = try await router.answer(input)
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: ClaudeFixtures.models)
+        let status = await router.status
+        XCTAssertEqual(status, .paused(.modelMissing, until: nil))
+    }
+
+    func testACallToTheOldModelCantPauseTheNewOne() async throws {
+        let (router, transport, _, _) = await makeHeldRouter()
+        let input = self.input
+        let call = Task { try await router.answer(input) }
+        try await transport.waitUntil(1)
+        let newer = ClaudeModelInfo(id: "claude-haiku-6", displayName: "Claude Haiku 6", createdAt: "2026-11-25T00:00:00Z", line: "haiku",
+                                    capabilities: ClaudeFixtures.model("claude-haiku-5-5").capabilities)
+        await router.update(settings: ClaudeSettings(isOn: true), key: fakeKey, models: [newer] + ClaudeFixtures.models)
+        transport.answer(0, with: .http(status: 404, body: ClaudeFixtures.error("not_found_error", "model: claude-haiku-5-5"), headers: [:]))
+        _ = try await call.value
+        let pause = await router.pause
+        XCTAssertNil(pause, "the old model being gone says nothing about the new one")
+    }
+
     func testALongerPauseSetMeanwhileIsKept() async throws {
         let (router, transport, _, clock) = await makeHeldRouter()
         let input = self.input

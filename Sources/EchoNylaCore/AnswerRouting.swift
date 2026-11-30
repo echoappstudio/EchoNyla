@@ -198,7 +198,9 @@ public actor ClaudeRouter: ModelAnswering {
     /// The last failure, for diagnostics (never holds the key).
     public private(set) var lastFailure: ClaudeFailure?
     public private(set) var ledger: ClaudeUsageLedger
-    private var testInFlight = false
+    /// The epoch of the one test call that is out, if any. A test started before the person acted
+    /// can't end or keep the pause (its answer is about the old setup), so it doesn't hold the slot.
+    private var testEpoch: Int?
     /// Bad requests in a row. One file the API won't take goes to Apple by itself; several in a
     /// row mean something is wrong with every request, so Claude pauses until the person acts.
     private var badRequestsInRow = 0
@@ -227,9 +229,19 @@ public actor ClaudeRouter: ModelAnswering {
         // A new model list (a background refresh) isn't the person acting.
         let changed = settings != self.settings || key != self.key
         let keyChanged = key != self.key
+        // ...but it can change which model the choice comes to ("Latest Haiku" after a release, or
+        // after Refresh Models once a model was retired). Calls to the old model then say nothing
+        // about the new one, and a "model is gone" pause is over.
+        let modelChanged = settings.choice.resolve(in: models).model?.id != self.settings.choice.resolve(in: self.models).model?.id
         self.settings = settings
         self.key = key
         self.models = models
+        if !changed, modelChanged {
+            epoch += 1
+            badRequestsInRow = 0
+            timeoutsInRow = 0
+            if pause?.reason == .modelMissing { pause = nil }
+        }
         if changed {
             epoch += 1
             badRequestsInRow = 0
@@ -267,7 +279,7 @@ public actor ClaudeRouter: ModelAnswering {
     public func resetOnLaunch() {
         pause = nil
         lastFailure = nil
-        testInFlight = false
+        testEpoch = nil
         badRequestsInRow = 0
         timeoutsInRow = 0
         epoch += 1
@@ -354,16 +366,18 @@ public actor ClaudeRouter: ModelAnswering {
         let now = clock()
         var isTest = false
         if let pause {
-            guard let until = pause.until, until <= now, !testInFlight else { return try await fallback(apple, reason: pause.reason) }
+            guard let until = pause.until, until <= now, testEpoch != epoch else { return try await fallback(apple, reason: pause.reason) }
             isTest = true
-            testInFlight = true
+            testEpoch = epoch
         }
-        defer { if isTest { testInFlight = false } }
+        let startEpoch = epoch
+        // Frees the slot only if a newer test hasn't taken it since.
+        defer { if isTest, testEpoch == startEpoch { testEpoch = nil } }
 
         let (call, sentText, sentPicture) = makeCall(ready.model)
         let provenance = AnswerProvenance(provider: .claude, modelID: ready.model.id, modelDisplayName: ready.model.name,
                                           effort: ready.effort?.rawValue, sentText: sentText, sentPicture: sentPicture, date: now)
-        let started = CallStart(isTest: isTest, epoch: epoch, at: now)
+        let started = CallStart(isTest: isTest, epoch: startEpoch, at: now)
         // Work out what happened first, and only then fall back to Apple, outside the `do`: an
         // error from Apple must never be taken for Claude failing.
         let failure: ClaudeFailure
