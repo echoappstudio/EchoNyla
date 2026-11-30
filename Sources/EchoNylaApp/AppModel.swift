@@ -933,6 +933,8 @@ final class AppModel {
             let receipt = try withAccess(to: url.deletingLastPathComponent()) { try mover.rename(url, to: name) }
             handledPaths.insert(receipt.movedURL.path)
             appMovedPaths.insert(url.path)
+            // A move that brought it here now finds it under its new name.
+            followName(from: url, to: receipt.movedURL)
             let detail = (automatic ? "Renamed by itself to " : "Renamed to ") + receipt.movedURL.lastPathComponent
             addActivity(ActivityEntry(kind: .renamed, fileName: url.lastPathComponent, detail: detail, receipt: receipt,
                                       filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle, provenance: provenance))
@@ -992,17 +994,18 @@ final class AppModel {
     /// A name put back on its own after the file was moved and renamed: the move's Undo (and Undo
     /// Last Move) now finds the file under its old name, instead of failing or taking another file
     /// that got the new name since.
-    private func followNamePutBack(_ rename: FileMoveReceipt) {
-        var changed = false
-        for index in activity.indices where activity[index].kind != .renamed && !activity[index].isUndone {
-            guard let move = activity[index].receipt, move.movedURL == rename.movedURL else { continue }
-            let updated = FileMoveReceipt(originalURL: move.originalURL, movedURL: rename.originalURL)
-            activity[index].receipt = updated
-            activity[index].filePath = rename.originalURL.path
-            if lastMove?.moves == [move] { saveLastMove(MoveBatchReceipt(moves: [updated])) }
-            changed = true
+    func followNamePutBack(_ rename: FileMoveReceipt) {
+        followName(from: rename.movedURL, to: rename.originalURL, except: rename)
+    }
+
+    /// A file EchoNyla moved got another name where it is: the moves in Activity and Undo Last Move
+    /// (one move or a whole batch) follow it.
+    private func followName(from old: URL, to new: URL, except: FileMoveReceipt? = nil) {
+        if let updated = ActivityEntry.followingName(activity, from: old, to: new) {
+            activity = updated
+            persist(activity, key: Keys.activity)
         }
-        if changed { persist(activity, key: Keys.activity) }
+        if let batch = lastMove?.followingName(from: old, to: new, except: except) { saveLastMove(batch) }
     }
 
     func markUndone(receipts: [FileMoveReceipt]) {
@@ -1077,11 +1080,7 @@ final class AppModel {
             activity[index].filePath = receipt.movedURL.path
             activity[index].proposedName = nil
             // Undo of the earlier move now brings the renamed file back (under its old name).
-            if let moveReceipt = activity[index].receipt, activity[index].kind != .renamed {
-                let updated = FileMoveReceipt(originalURL: moveReceipt.originalURL, movedURL: receipt.movedURL)
-                activity[index].receipt = updated
-                if lastMove?.moves == [moveReceipt] { saveLastMove(MoveBatchReceipt(moves: [updated])) }
-            }
+            followName(from: url, to: receipt.movedURL)
             let run = activity[index]
             addActivity(ActivityEntry(kind: .renamed, fileName: url.lastPathComponent,
                                       detail: (automatic ? "Renamed by itself to " : "Renamed to ") + receipt.movedURL.lastPathComponent,
@@ -1361,6 +1360,12 @@ final class AppModel {
             let ready = state.update(snapshots(of: folder), now: now)
             watchStates[folder.path] = state
             learnFromFinderMoves(state.departed)
+            // A file that has left frees its name: a new file arriving under it later (this month's
+            // invoice.pdf) is sorted, and a move of it in Finder is learned from, like any other.
+            for file in state.departed {
+                handledPaths.remove(file.path)
+                appMovedPaths.remove(file.path)
+            }
             for path in ready where !handledPaths.contains(path) {
                 handledPaths.insert(path)
                 // Protected files (Never Touch) are never read or moved by themselves.
@@ -1534,8 +1539,7 @@ final class AppModel {
                     if let entryID = performMove(file, to: target, kind: .autoMoved, detail: detail, ai: judged.decision, enrich: false,
                                                  runID: runID, runTitle: title) {
                         moved += 1
-                        if judged.renamesByItself, judged.decision.proposedName != nil {
-                            applyProposedName(entryID, automatic: true)
+                        if judged.renamesByItself, judged.decision.proposedName != nil, applyProposedName(entryID, automatic: true) {
                             renamed += 1
                         }
                     }
@@ -2015,7 +2019,8 @@ final class AppModel {
         handledPaths.insert(receipt.movedURL.path)
         appMovedPaths.insert(receipt.originalURL.path)
         let origin = reorganizeOrigins[receipt.originalURL.path] ?? receipt.originalURL.path
-        if reorganizeLocations[origin] != nil { reorganizeLocations[origin] = receipt.movedURL }
+        // A copy put in the Trash is no longer one of the run's files (nothing takes it back out).
+        if reorganizeLocations[origin] != nil { reorganizeLocations[origin] = trashed ? nil : receipt.movedURL }
         reorganizeOrigins[receipt.movedURL.path] = origin
         if reorganizeRun == nil || reorganizeRun?.isUndone == true { reorganizeRun = ReorganizeRun() }
         reorganizeRun?.changes.append(receipt)
@@ -2043,7 +2048,12 @@ final class AppModel {
         return true
     }
 
-    private func saveReorganizeRun() {
+    /// Where a file the run listed is now: renamed or moved since, it's found under its new address.
+    private func reorganizeCurrent(of url: URL) -> URL {
+        reorganizeLocations[reorganizeOrigins[url.path] ?? url.path] ?? url
+    }
+
+    func saveReorganizeRun() {
         reorganizeRun?.save()
         reorganizeUnsaved = 0
     }
@@ -2210,7 +2220,7 @@ final class AppModel {
                 userError = "Enter a valid name for the \(group.name) folder."
                 continue
             }
-            let files = group.files.filter { fileManager.fileExists(atPath: $0.path) }
+            let files = group.files.map(reorganizeCurrent(of:)).filter { fileManager.fileExists(atPath: $0.path) }
             let movable = files.filter { !isProtected($0, isFolder: false) }
             leftProtected += files.count - movable.count
             // No folder is made inside a protected folder, or for a group with nothing left to move.
@@ -2234,7 +2244,7 @@ final class AppModel {
             } catch {
                 userError = "Could not make the \(name) folder: \(error.localizedDescription)"
             }
-            let paths = Set(group.files.filter { !isProtected($0, isFolder: false) }.map(\.path))
+            let paths = Set((group.files + files).filter { !isProtected($0, isFolder: false) }.map(\.path))
             reorganizeItems.removeAll { paths.contains($0.id) }
         }
         reorganizeGroups.removeAll(where: \.isSelected)
@@ -2242,7 +2252,7 @@ final class AppModel {
 
         var trashed = 0
         for duplicate in reorganizeDuplicates where duplicate.isSelected {
-            for copy in duplicate.copies where reorganizeTrash(copy, keeping: duplicate.keep) {
+            for copy in duplicate.copies where reorganizeTrash(reorganizeCurrent(of: copy), keeping: reorganizeCurrent(of: duplicate.keep)) {
                 trashed += 1
                 done.insert(copy.path)
             }
@@ -2488,6 +2498,8 @@ final class AppModel {
         let checker = freshProtector()
 
         var leftProtected = 0
+        // Files renamed just now, by old path, so a new-folder group still finds them.
+        var renamedTo: [String: URL] = [:]
         for row in cleanupRows where (row.isSelected || row.renameSelected) && (!onlySure || row.bucket == .sure || row.nameIsSure) {
             guard !checker.isProtected(row.url, isFolder: false) else {
                 leftProtected += 1
@@ -2500,6 +2512,7 @@ final class AppModel {
                     receipts.append(receipt)
                     handledPaths.insert(receipt.movedURL.path)
                     appMovedPaths.insert(source.path)
+                    renamedTo[source.path] = receipt.movedURL
                     source = receipt.movedURL
                     renamedCount += 1
                 } catch {
@@ -2533,7 +2546,7 @@ final class AppModel {
                     let (newFolder, wasCreated) = try createOrFindFolder(named: safeName, in: parent)
                     createdFolderURL = newFolder
                     folderWasCreated = wasCreated
-                    let present = group.files.filter { fileManager.fileExists(atPath: $0.path) }
+                    let present = group.files.map { renamedTo[$0.path] ?? $0 }.filter { fileManager.fileExists(atPath: $0.path) }
                     let movable = present.filter { !checker.isProtected($0, isFolder: false) }
                     leftProtected += present.count - movable.count
                     for file in movable {
@@ -2642,7 +2655,9 @@ final class AppModel {
             for url in urls {
                 guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
                       values.isRegularFile == true,
-                      values.isSymbolicLink != true else { continue }
+                      values.isSymbolicLink != true,
+                      // Still downloading: moving or renaming it would break the download.
+                      !AutoMovePolicy.isPartialDownload(fileName: url.lastPathComponent) else { continue }
                 if checker.isProtected(url, isFolder: false) {
                     cleanupProtectedCount += 1
                     continue

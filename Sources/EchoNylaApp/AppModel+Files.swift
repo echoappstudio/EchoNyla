@@ -308,6 +308,10 @@ extension AppModel {
             handledPaths.insert(receipt.originalURL.path)
             markUndone(receipts: [receipt])
             if lastMove?.moves.contains(receipt) == true { saveLastMove(nil) }
+            // A name put back: a move of this file now finds it under that name again.
+            if receipt.originalURL.deletingLastPathComponent().path == receipt.movedURL.deletingLastPathComponent().path {
+                followNamePutBack(receipt)
+            }
             if previewURL?.standardizedFileURL.path == event.to { previewURL = receipt.originalURL }
             note("Put back: \(receipt.originalURL.lastPathComponent).")
             files.reloadAll()

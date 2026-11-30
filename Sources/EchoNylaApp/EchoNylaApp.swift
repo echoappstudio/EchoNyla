@@ -44,6 +44,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Quitting during Deep Reorganize: the changes not saved yet are saved, so Undo All after the
+    /// next launch puts back every one of them.
+    func applicationWillTerminate(_ notification: Notification) {
+        AppModel.shared.saveReorganizeRun()
+        AppModel.shared.saveReviewedFiles()
+    }
 }
 
 /// The tabs of the main window.

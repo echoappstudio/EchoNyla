@@ -144,4 +144,63 @@ final class FileMoveTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: original), Data("mine".utf8))
         XCTAssertEqual(try Data(contentsOf: rename.movedURL), Data("someone else's".utf8), "the other file stays")
     }
+
+    /// A file moved by itself and later renamed where it landed (Check This Folder): the move's
+    /// Undo, in Activity and in a whole Undo Last Move batch, brings it back from its new name.
+    func testMoveFollowsALaterRenameInActivityAndInABatch() throws {
+        let box = try makeSandbox()
+        let first = box.source.appendingPathComponent("scan.pdf")
+        let second = box.source.appendingPathComponent("notes.txt")
+        try Data("mine".utf8).write(to: first)
+        try Data("other".utf8).write(to: second)
+        let mover = FileMoveService()
+        let moveA = try mover.move(first, to: box.destination)
+        let moveB = try mover.move(second, to: box.destination)
+        let batch = MoveBatchReceipt(moves: [moveA, moveB])
+        let entries = [
+            ActivityEntry(kind: .autoMoved, fileName: "scan.pdf", detail: "", receipt: moveA, filePath: moveA.movedURL.path),
+            ActivityEntry(kind: .autoMoved, fileName: "notes.txt", detail: "", receipt: moveB, filePath: moveB.movedURL.path),
+        ]
+        let rename = try mover.rename(moveA.movedURL, to: "Electric bill.pdf")
+
+        let followed = try XCTUnwrap(ActivityEntry.followingName(entries, from: rename.originalURL, to: rename.movedURL))
+        XCTAssertEqual(followed[0].receipt?.movedURL, rename.movedURL)
+        XCTAssertEqual(followed[0].filePath, rename.movedURL.path)
+        XCTAssertEqual(followed[1], entries[1], "another file's move is unchanged")
+        XCTAssertNil(ActivityEntry.followingName(entries, from: box.root.appendingPathComponent("x"), to: rename.movedURL))
+
+        let followedBatch = try XCTUnwrap(batch.followingName(from: rename.originalURL, to: rename.movedURL))
+        // A new file gets the old name since; Undo Last Move must not take it.
+        try Data("someone else's".utf8).write(to: moveA.movedURL)
+        try mover.undo(followedBatch)
+        XCTAssertEqual(try Data(contentsOf: first), Data("mine".utf8))
+        XCTAssertEqual(try Data(contentsOf: second), Data("other".utf8))
+        XCTAssertEqual(try Data(contentsOf: moveA.movedURL), Data("someone else's".utf8), "the other file stays")
+    }
+
+    /// Putting a name back leaves the rename itself alone in a batch, and skips undone moves.
+    func testFollowingANamePutBackLeavesTheRenameAndUndoneMoves() throws {
+        let box = try makeSandbox()
+        let moved = box.destination.appendingPathComponent("scan.pdf")
+        let renamed = box.destination.appendingPathComponent("Bill.pdf")
+        let rename = FileMoveReceipt(originalURL: moved, movedURL: renamed)
+        let batch = MoveBatchReceipt(moves: [rename])
+        XCTAssertNil(batch.followingName(from: renamed, to: moved, except: rename))
+
+        let move = FileMoveReceipt(originalURL: box.source.appendingPathComponent("scan.pdf"), movedURL: renamed)
+        let entries = [
+            ActivityEntry(kind: .renamed, fileName: "scan.pdf", detail: "", receipt: rename, filePath: renamed.path),
+            ActivityEntry(kind: .moved, fileName: "scan.pdf", detail: "", receipt: move, filePath: renamed.path, isUndone: true),
+        ]
+        XCTAssertNil(ActivityEntry.followingName(entries, from: renamed, to: moved))
+    }
+
+    func testPartialDownloadsAreRecognised() {
+        for name in ["report.pdf.crdownload", "movie.mp4.part", "Song.m4a.download", "a.OPDOWNLOAD", "x.partial"] {
+            XCTAssertTrue(AutoMovePolicy.isPartialDownload(fileName: name), name)
+        }
+        for name in ["report.pdf", "Setup.dmg", "part", "download.pdf"] {
+            XCTAssertFalse(AutoMovePolicy.isPartialDownload(fileName: name), name)
+        }
+    }
 }

@@ -24,6 +24,14 @@ public enum AutoMovePolicy {
         "download", "crdownload", "part", "partial", "opdownload", "tmp", "icloud", "dmg", "pkg", "mpkg", "app"
     ]
 
+    /// Downloads still being written by a browser. Clean Up leaves them out: moving or renaming one
+    /// breaks the download.
+    public static let partialDownloadExtensions: Set<String> = ["download", "crdownload", "part", "partial", "opdownload"]
+
+    public static func isPartialDownload(fileName: String) -> Bool {
+        partialDownloadExtensions.contains(URL(fileURLWithPath: fileName).pathExtension.lowercased())
+    }
+
     public static func isIgnored(fileName: String) -> Bool {
         fileName.hasPrefix(".") || ignoredExtensions.contains(URL(fileURLWithPath: fileName).pathExtension.lowercased())
     }
@@ -192,6 +200,23 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         self.runID = runID
         self.runTitle = runTitle
         self.provenance = provenance
+    }
+
+    /// The list after a file that was moved (and not put back) got another name where it is now
+    /// (`old` to `new`): each such move's Undo then brings the file back from its new name, and
+    /// can't take a different file that gets the old name later. Renames are left as they are.
+    /// Nil when no entry is about that file.
+    public static func followingName(_ list: [ActivityEntry], from old: URL, to new: URL) -> [ActivityEntry]? {
+        let oldPath = old.standardizedFileURL.path
+        var result = list
+        var changed = false
+        for index in result.indices where result[index].kind != .renamed && !result[index].isUndone {
+            guard let move = result[index].receipt, move.movedURL.standardizedFileURL.path == oldPath else { continue }
+            result[index].receipt = FileMoveReceipt(originalURL: move.originalURL, movedURL: new)
+            result[index].filePath = new.path
+            changed = true
+        }
+        return changed ? result : nil
     }
 
     /// Newest first, at most `limit` entries; a new suggestion replaces an older one for the same file.

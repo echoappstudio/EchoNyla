@@ -21,6 +21,22 @@ public struct MoveBatchReceipt: Codable, Equatable, Sendable {
     }
 }
 
+extension MoveBatchReceipt {
+    /// The batch after a file it moved was renamed where it is now (`old` to `new`), so Undo finds
+    /// the file under its new name. `except` (the rename itself, when its name is being put back)
+    /// is left as it is. Nil when nothing in the batch is about that file.
+    public func followingName(from old: URL, to new: URL, except: FileMoveReceipt? = nil) -> MoveBatchReceipt? {
+        let oldPath = old.standardizedFileURL.path
+        var changed = false
+        let updated = moves.map { move -> FileMoveReceipt in
+            guard move != except, move.movedURL.standardizedFileURL.path == oldPath else { return move }
+            changed = true
+            return FileMoveReceipt(originalURL: move.originalURL, movedURL: new)
+        }
+        return changed ? MoveBatchReceipt(moves: updated, createdFolders: createdFolders) : nil
+    }
+}
+
 public enum FileMoveError: Error, Equatable {
     case sourceDoesNotExist
     case sourceIsDirectory
