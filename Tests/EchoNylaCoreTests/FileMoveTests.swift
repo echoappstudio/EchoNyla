@@ -215,6 +215,72 @@ final class FileMoveTests: XCTestCase {
         XCTAssertNil(ActivityEntry.forgettingUndo(entries, at: box.destination.appendingPathComponent("c.pdf")))
     }
 
+    /// A/p to B/p, then B/p to C/p, then another file renamed to B/p: the first move keeps its Undo
+    /// (undoing newest first brings p back to B/p before it goes), and Undo waits for the newer changes.
+    func testAChangeWhoseFileMovedOnKeepsItsUndoAndWaits() throws {
+        let box = try makeSandbox()
+        let a = box.root.appendingPathComponent("A/p.pdf"), b = box.source.appendingPathComponent("p.pdf")
+        let c = box.destination.appendingPathComponent("p.pdf"), q = box.source.appendingPathComponent("q.pdf")
+        let m1 = ActivityEntry(kind: .moved, fileName: "p.pdf", detail: "", receipt: FileMoveReceipt(originalURL: a, movedURL: b), filePath: b.path)
+        let m2 = ActivityEntry(kind: .moved, fileName: "p.pdf", detail: "", receipt: FileMoveReceipt(originalURL: b, movedURL: c), filePath: c.path)
+        let rename = ActivityEntry(kind: .renamed, fileName: "q.pdf", detail: "", receipt: FileMoveReceipt(originalURL: q, movedURL: b), filePath: b.path)
+
+        // The rename is about to be added: M1 keeps its Undo.
+        XCTAssertNil(ActivityEntry.forgettingUndo([m2, m1], at: b))
+        // With M2 undone, nothing brings p back to B/p: M1 loses it.
+        var undoneM2 = m2
+        undoneM2.isUndone = true
+        XCTAssertNil(try XCTUnwrap(ActivityEntry.forgettingUndo([undoneM2, m1], at: b))[1].receipt)
+
+        var list = [rename, m2, m1]
+        XCTAssertNotNil(ActivityEntry.undoBlocker(list, for: m1.id))
+        XCTAssertNil(ActivityEntry.undoBlocker(list, for: m2.id), "nothing newer took C/p")
+        list[0].isUndone = true
+        XCTAssertEqual(ActivityEntry.undoBlocker(list, for: m1.id)?.id, m2.id)
+        list[1].isUndone = true
+        XCTAssertNil(ActivityEntry.undoBlocker(list, for: m1.id), "free once the newer changes are undone")
+
+        // The rename stands, M2 undone: the rename's file is at B/p now, so M1 still waits.
+        list[0].isUndone = false
+        XCTAssertEqual(ActivityEntry.undoBlocker(list, for: m1.id)?.id, rename.id)
+    }
+
+    /// A move followed by a rename of the same file: the move's Undo already takes the renamed file,
+    /// so the rename doesn't block it. A rename isn't exempt from a newer move of its file.
+    func testAFollowedMoveIsNotBlockedByItsOwnRename() {
+        let original = URL(fileURLWithPath: "/tmp/EchoNylaTests/Source/scan.pdf")
+        let moved = URL(fileURLWithPath: "/tmp/EchoNylaTests/Bills/scan.pdf")
+        let renamed = URL(fileURLWithPath: "/tmp/EchoNylaTests/Bills/Bill.pdf")
+        // After the rename, followingName points the move at the new name.
+        let move = ActivityEntry(kind: .moved, fileName: "scan.pdf", detail: "", receipt: FileMoveReceipt(originalURL: original, movedURL: renamed),
+                                 filePath: renamed.path)
+        let rename = ActivityEntry(kind: .renamed, fileName: "scan.pdf", detail: "", receipt: FileMoveReceipt(originalURL: moved, movedURL: renamed),
+                                   filePath: renamed.path)
+        XCTAssertNil(ActivityEntry.undoBlocker([rename, move], for: move.id))
+        XCTAssertNil(ActivityEntry.undoBlocker([rename, move], for: rename.id))
+
+        let later = ActivityEntry(kind: .moved, fileName: "Bill.pdf", detail: "",
+                                  receipt: FileMoveReceipt(originalURL: renamed, movedURL: URL(fileURLWithPath: "/tmp/EchoNylaTests/Old/Bill.pdf")),
+                                  filePath: "/tmp/EchoNylaTests/Old/Bill.pdf")
+        XCTAssertEqual(ActivityEntry.undoBlocker([later, rename, move], for: rename.id)?.id, later.id)
+        XCTAssertEqual(ActivityEntry.undoBlocker([later, rename, move], for: move.id)?.id, later.id)
+    }
+
+    /// The folder a change made is saved with it, and Activity saved before it existed still loads.
+    func testCreatedFolderIsSavedAndOldActivityStillLoads() throws {
+        let folder = URL(fileURLWithPath: "/tmp/EchoNylaTests/Trip", isDirectory: true)
+        let entry = ActivityEntry(kind: .moved, fileName: "a.jpg", detail: "Moved by Clean Up", filePath: "/tmp/EchoNylaTests/Trip/a.jpg",
+                                  createdFolder: folder)
+        let decoded = try JSONDecoder().decode(ActivityEntry.self, from: JSONEncoder().encode(entry))
+        XCTAssertEqual(decoded.createdFolder, folder)
+
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(entry)) as? [String: Any])
+        old["createdFolder"] = nil
+        let loaded = try JSONDecoder().decode(ActivityEntry.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertNil(loaded.createdFolder)
+        XCTAssertEqual(loaded.fileName, "a.jpg")
+    }
+
     /// A move undone on its own leaves Undo Last Move, so a file that gets its place later stays put.
     func testABatchWithoutAnUndoneMoveLeavesTheNewFileAtItsPlace() throws {
         let box = try makeSandbox()
