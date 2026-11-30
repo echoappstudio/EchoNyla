@@ -390,7 +390,54 @@ public final class NeverTouch: @unchecked Sendable {
         }) {
             return webMarker
         }
+        // Saved pages that link to each other or to a picture beside them (an offline copy of a
+        // course or a site): renaming any of them breaks the links. A page that only links out
+        // to the web doesn't count, so a folder of single saved pages can still be tidied.
+        if linksToNeighbours(in: folder, names: names) { return linkedPagesMarker }
         return nil
+    }
+
+    /// What a folder of linked pages shows in the UI ("has linked web pages").
+    public static let linkedPagesMarker = "linked web pages"
+    /// At most this many pages, and this many bytes of each, are read to look for links.
+    static let pagesRead = 20
+    static let pageBytesRead = 512 * 1024
+
+    /// True when a page in `folder` links (href or src) to another file or folder there by name.
+    static func linksToNeighbours(in folder: String, names: [String]) -> Bool {
+        let pages = names.filter { ["htm", "html"].contains(($0 as NSString).pathExtension.lowercased()) }
+        guard !pages.isEmpty, names.count > 1 else { return false }
+        let neighbours = Set(names.map { $0.lowercased() })
+        for page in pages.sorted().prefix(pagesRead) {
+            guard let handle = FileHandle(forReadingAtPath: folder + "/" + page) else { continue }
+            let data = (try? handle.read(upToCount: pageBytesRead)) ?? Data()
+            try? handle.close()
+            let text = String(decoding: data, as: UTF8.self)
+            for target in linkTargets(in: text) where target != page.lowercased() && neighbours.contains(target) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The first part of each relative link in `html` ("Key Terms.html", "images" for
+    /// "images/logo.png"), lowercased and decoded. Web addresses, anchors and mail links are left out.
+    static func linkTargets(in html: String) -> Set<String> {
+        guard let pattern = try? NSRegularExpression(pattern: #"(?:href|src)\s*=\s*["']([^"'#?]+)"#, options: [.caseInsensitive]) else { return [] }
+        var targets: Set<String> = []
+        let range = NSRange(html.startIndex..., in: html)
+        for match in pattern.matches(in: html, range: range) {
+            guard let found = Range(match.range(at: 1), in: html) else { continue }
+            var link = String(html[found]).trimmingCharacters(in: .whitespaces)
+            let lower = link.lowercased()
+            if lower.contains("://") || lower.hasPrefix("//") || lower.hasPrefix("/") || lower.hasPrefix("mailto:")
+                || lower.hasPrefix("data:") || lower.hasPrefix("javascript:") || lower.hasPrefix("tel:") { continue }
+            while link.hasPrefix("./") { link.removeFirst(2) }
+            guard let first = link.split(separator: "/").first, first != ".." else { continue }
+            let part = String(first)
+            targets.insert((part.removingPercentEncoding ?? part).lowercased())
+        }
+        return targets
     }
 }
 
