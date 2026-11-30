@@ -297,4 +297,35 @@ final class NeverTouchTests: XCTestCase {
             XCTAssertFalse(KeepsItsName.applies(to: name), name)
         }
     }
+
+    // A saved course: pages that link to each other by name and to a banner beside them.
+    func testSavedPagesThatLinkToEachOtherAreProtected() throws {
+        let course = "Downloads/BUS 200 (2026 Summer)"
+        try write(course + "/Table of Contents.html",
+                  ##"<a href="Key%20Terms.html">Key terms</a> <img src='./umsOffice365Banner.png'> <a href="https://d2l.example.edu/x">D2L</a>"##)
+        try write(course + "/Key Terms.html", "<p>Flip cards</p>")
+        let banner = try file(course + "/umsOffice365Banner.png")
+        let never = checker()
+        XCTAssertEqual(never.protection(for: banner), .automatic(folder: path(course), marker: NeverTouch.linkedPagesMarker))
+        XCTAssertEqual(never.protection(for: home.appendingPathComponent(course), isFolder: true)?.label, "has linked web pages")
+    }
+
+    func testSavedPagesThatOnlyLinkOutCanStillBeTidied() throws {
+        // Gemini or ChatGPT exports: each page stands alone, its links go to the web or to itself.
+        try write("Downloads/Gemini/gemini-code-1.html", ##"<a href="https://gemini.google.com">Gemini</a> <a href="#top">Top</a>"##)
+        try write("Downloads/Gemini/gemini-code-2.html", ##"<script src="https://cdn.example.com/x.js"></script> <a href="gemini-code-2.html">this</a>"##)
+        try write("Downloads/Gemini/gemini-code-3.html", ##"<a href="../Other/page.html">elsewhere</a> <a href="mailto:a@b.c">mail</a>"##)
+        XCTAssertNil(checker().protection(for: try file("Downloads/Gemini/notes.pdf")))
+    }
+
+    func testLinkTargets() {
+        let html = ##"<a HREF = "Key%20Terms.html#q1">x</a><img src="images/logo.png"><a href='./b.htm?x=1'>b</a><a href="/root.html">r</a><a href="data:x">d</a>"##
+        XCTAssertEqual(NeverTouch.linkTargets(in: html), ["key terms.html", "images", "b.htm"])
+    }
+
+    private func write(_ relative: String, _ text: String) throws {
+        let url = home.appendingPathComponent(relative)
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
+    }
 }
