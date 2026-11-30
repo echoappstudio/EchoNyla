@@ -91,6 +91,12 @@ public struct FileFacts: Equatable, Sendable {
             || !imageLabels.isEmpty || !downloadedFrom.isEmpty
     }
 
+    /// True when anything here was read from inside the file (its text, speech, what's in a
+    /// picture, names, language or page count), which only happens with "Look inside files" on.
+    public var hasReadInside: Bool {
+        !text.isEmpty || !speech.isEmpty || !imageLabels.isEmpty || !names.isEmpty || language != nil || pageCount != nil
+    }
+
     /// The facts as Apple Intelligence sees them. Long numbers (account, card, order and phone
     /// numbers) are hidden, and the text is shortened.
     public func promptText(textLimit: Int = 1_200) -> String {

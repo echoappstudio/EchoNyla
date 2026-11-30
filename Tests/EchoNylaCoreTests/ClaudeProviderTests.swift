@@ -854,6 +854,29 @@ final class ClaudeRouterTests: XCTestCase {
         XCTAssertTrue(PictureNeed.wanted(shot), "Apple on this Mac still gets it")
     }
 
+    func testAVideoWhoseSpeechWasHeardGoesToClaudeWithoutAPicture() {
+        var video = FileFacts(fileName: "Lecture.mov")
+        XCTAssertTrue(PictureNeed.wantedOffDevice(video), "nothing heard: a frame helps")
+        video.speech = String(repeating: "Today we cover cell division and mitosis ", count: 10)
+        XCTAssertFalse(PictureNeed.wantedOffDevice(video), "the words say enough, so no frame leaves the Mac")
+        XCTAssertTrue(PictureNeed.wanted(video), "Apple on this Mac still gets it")
+    }
+
+    func testFactsKnowWhenSomethingWasReadFromInside() {
+        let outside = FileFacts(fileName: "Statement 4111 1111 1111 1111.pdf", byteCount: 1_000, isScreenshot: true,
+                                downloadedFrom: ["example.com"])
+        XCTAssertFalse(outside.hasReadInside, "the name and details aren't read from inside")
+        var inside = outside
+        inside.pageCount = 2
+        XCTAssertTrue(inside.hasReadInside)
+        inside = outside
+        inside.imageLabels = ["document"]
+        XCTAssertTrue(inside.hasReadInside)
+        inside = outside
+        inside.speech = "hello"
+        XCTAssertTrue(inside.hasReadInside)
+    }
+
     func testTryAgainResetsTheBadRequestCount() async throws {
         let bad = FakeClaudeTransport.Reply.http(status: 400, body: ClaudeFixtures.error("invalid_request_error", "Could not process image"), headers: [:])
         let (router, _, _, _) = await makeRouter([bad, bad, bad, bad])

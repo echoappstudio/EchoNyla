@@ -678,7 +678,8 @@ final class AppModel {
             }
             folderLearnProgress = "Learning \(folder.name): \(number + 1) of \(files.count)…"
             preparer.update(readContents: readContents, seesPictures: picturesWanted())
-            let prepared = await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil)
+            let prepared = await honoringReadContents(await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil),
+                                                      url: file)
             guard let answer = await askModel(prepared, url: file, instructions: instructions, folderNames: [], currentFolderName: nil,
                                               examples: [])?.value else { continue }
             descriptions.append(answer.whatItIs)
@@ -1266,6 +1267,7 @@ final class AppModel {
         // Whatever the caller checked, a file in a Never Touch folder never reaches Claude.
         let appleOnly = appleOnly || isProtected(url, isFolder: false)
         guard appleOnly ? appleReady : aiReady else { return nil }
+        let prepared = await honoringReadContents(prepared, url: url)
         let facts = prepared.facts
         let locked = lockedDestinationIDs
         let examples = DecisionPrompt.examples(learning: learning, destinations: destinations, locked: locked, leavingOut: facts.fileName,
@@ -1279,6 +1281,13 @@ final class AppModel {
         if !autoRename { checked.renamesByItself = false }
         rememberInsight(checked, facts: facts, url: url)
         return checked
+    }
+
+    /// A file read (or read ahead) while "Look inside files" was on, after it was turned off during
+    /// a run: read again with only its name and details, so nothing from inside it reaches a model.
+    private func honoringReadContents(_ prepared: PreparedFile, url: URL) async -> PreparedFile {
+        guard !readContents, prepared.picture != nil || prepared.facts.hasReadInside else { return prepared }
+        return await PreparedFile.read(url, readContents: false, seesPictures: false)
     }
 
     /// The rules and the folders: the same for every file until a folder changes.
@@ -2899,7 +2908,8 @@ final class AppModel {
             let facts = factsByPath[url.path] ?? FileFacts(fileName: url.lastPathComponent)
             var line = "\(number + 1). \(TextTools.redactLongNumbers(TextTools.promptLine(url.lastPathComponent))) (\(facts.kind.label))"
             if let host = facts.downloadedFrom.first { line += ", from \(host)" }
-            let text = TextTools.promptLine(facts.text)
+            // Read earlier in this review: "Look inside files" may have been turned off since.
+            let text = readContents ? TextTools.promptLine(facts.text) : ""
             if !text.isEmpty { line += ": " + String(TextTools.redactLongNumbers(text).prefix(140)) }
             lines.append(line)
         }
