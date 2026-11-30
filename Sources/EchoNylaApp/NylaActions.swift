@@ -26,6 +26,13 @@ enum NylaActions {
         return urls
     }
 
+    /// Refuses a place where nothing is anymore (moved, deleted, or on a drive that was ejected).
+    static func requireExisting(_ url: URL) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw NylaActionError("EchoNyla can't find \(url.lastPathComponent). It may have moved, or its drive isn't connected.")
+        }
+    }
+
     /// Why nothing can be sorted: no favorites yet, or every one is inside a Never Touch folder.
     static func noDestinationsText(_ model: AppModel) -> String {
         model.favoriteFolders.isEmpty ? "Add a favorite folder in EchoNyla first (Folders & Rules)."
@@ -89,7 +96,10 @@ struct DescribeFileIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
         guard let url = try NylaActions.places(of: [file]).first else { throw NylaActionError("Pick a file.") }
+        try NylaActions.requireExisting(url)
         let model = AppModel.shared
+        // A folder isn't a file to describe, and a project folder would only count as Never Touch from inside it.
+        guard !model.isFolder(url) else { throw NylaActionError("EchoNyla describes files, not folders.") }
         if let reason = model.aiUnavailableReason { throw NylaActionError("AI isn't ready. \(reason)") }
         let appleOnly = model.isProtected(url, isFolder: false)
         if appleOnly, !model.appleReady {
@@ -126,6 +136,7 @@ struct OpenInFilesIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         guard let url = try NylaActions.places(of: [item]).first else { throw NylaActionError("Pick a file or folder.") }
+        try NylaActions.requireExisting(url)
         NylaActions.showInFiles(url)
         return .result()
     }
