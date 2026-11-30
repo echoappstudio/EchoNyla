@@ -20,6 +20,8 @@ extension AppModel {
         previewSelectionCount = count
         guard previewURL?.standardizedFileURL != url?.standardizedFileURL else { return }
         previewURL = url
+        // An Ask is for the file it was clicked on, not for whenever that file is selected again.
+        if paneAskedPath != url?.path { paneAskedPath = nil }
         FilePreviewKeys.shared.selectionChanged()
         readForPane(url)
     }
@@ -87,9 +89,14 @@ extension AppModel {
             guard !Task.isCancelled, previewURL == url else { return }
             paneFacts = facts
             paneReading = false
-            guard aiReady, insight(for: url) == nil else { return }
+            // The pane's "What it is" line comes from Apple Intelligence, on this Mac and free, even
+            // with Claude on. Claude is asked only on a Mac without Apple Intelligence, and then only
+            // when you click Ask (each look is billed to your key).
+            let appleOnly = paneUsesApple(url)
+            guard appleOnly ? appleReady : aiReady, insight(for: url) == nil else { return }
+            if !appleOnly, claudeAnswers, paneAskedPath != url.path { return }
             paneAsking = true
-            _ = await judge(url, facts: facts)
+            _ = await judge(url, facts: facts, appleOnly: appleOnly)
             guard !Task.isCancelled, previewURL == url else { return }
             paneAsking = false
             if insight(for: url) == nil {
@@ -98,9 +105,34 @@ extension AppModel {
         }
     }
 
+    /// Apple Intelligence describes files in the preview pane whenever it can, and always for a file
+    /// in a Never Touch folder.
+    func paneUsesApple(_ url: URL) -> Bool {
+        appleReady || isProtected(url, isFolder: false)
+    }
+
+    /// The pane's "Ask Claude What It Is" (and the Files menu item): one look at this file.
+    func askAboutFileInPane(_ url: URL) {
+        // An empty answer kept from an earlier try doesn't stop this one.
+        if let known = insight(for: url), known.summary.isEmpty, let key = reviewKey(url) {
+            insights.remove(key)
+            insightsVersion += 1
+        }
+        if !previewPaneShown { togglePreviewPane() }
+        paneAskedPath = url.path
+        if previewURL == url {
+            paneFactsPath = nil
+            readForPane(url)
+        } else {
+            select(url)
+        }
+    }
+
     /// "Ask Again" in the pane: Apple Intelligence looks at the file fresh.
     func askAgainForPane() {
-        guard let url = previewURL, aiReady else { return }
+        guard let url = previewURL, paneUsesApple(url) ? appleReady : aiReady else { return }
+        forgetClaudeAnswers(for: url)
+        paneAskedPath = url.path
         if let key = reviewKey(url) { insights.remove(key) }
         insightsVersion += 1
         paneFactsPath = nil
@@ -142,7 +174,8 @@ extension AppModel {
         let decision = judged.decision
         let insight = FileInsight(summary: decision.summary, proposedName: decision.proposedName, nameIsSure: judged.nameIsSure,
                                   destinationID: decision.destinationID, folderIsSure: decision.isConfident, reason: decision.reason,
-                                  names: facts.names, speech: facts.speech, language: facts.language)
+                                  names: facts.names, speech: facts.speech, language: facts.language,
+                                  provenance: decision.provenance)
         storeInsight(insight, url: url)
     }
 
@@ -179,9 +212,10 @@ extension AppModel {
 
     func quickSuggestion(for url: URL, isScreenshot: Bool = false) -> QuickSuggestion? {
         let folder = url.deletingLastPathComponent().standardizedFileURL.path
-        guard !destinations.isEmpty, !isInFavorite(folder) else { return nil }
-        if let known = insight(for: url), let id = known.destinationID, let name = destinationName(for: id) {
-            return (id, name, known.folderIsSure, .appleIntelligence(reason: known.reason, isSure: known.folderIsSure))
+        guard !destinations.isEmpty, !isInFavorite(folder), !isProtected(url, isFolder: false) else { return nil }
+        if let known = insight(for: url), let id = known.destinationID, protectedFavorites[id]?.blocksSorting != true, let name = destinationName(for: id) {
+            return (id, name, known.folderIsSure, .appleIntelligence(reason: known.reason, isSure: known.folderIsSure,
+                                                                       model: Self.answeredBy(known.provenance)))
         }
         guard let ranked = SuggestionEngine.suggestRanked(fileName: url.lastPathComponent, destinations: destinations, rules: rules,
                                                           learning: learning, isScreenCapture: isScreenshot),
@@ -191,9 +225,11 @@ extension AppModel {
 
     /// The same, for a file in a Files list.
     func quickSuggestion(for item: BrowserItem) -> QuickSuggestion? {
-        guard !item.isFolder, !destinations.isEmpty, !isInFavorite(item.url.deletingLastPathComponent().standardizedFileURL.path) else { return nil }
-        if let known = insight(for: item), let id = known.destinationID, let name = destinationName(for: id) {
-            return (id, name, known.folderIsSure, .appleIntelligence(reason: known.reason, isSure: known.folderIsSure))
+        guard !item.isFolder, !destinations.isEmpty, !isInFavorite(item.url.deletingLastPathComponent().standardizedFileURL.path),
+              !isProtected(item.url, isFolder: false) else { return nil }
+        if let known = insight(for: item), let id = known.destinationID, protectedFavorites[id]?.blocksSorting != true, let name = destinationName(for: id) {
+            return (id, name, known.folderIsSure, .appleIntelligence(reason: known.reason, isSure: known.folderIsSure,
+                                                                       model: Self.answeredBy(known.provenance)))
         }
         guard let ranked = SuggestionEngine.suggestRanked(fileName: item.name, destinations: destinations, rules: rules,
                                                           learning: learning, isScreenCapture: item.isScreenshot),
@@ -303,7 +339,7 @@ extension AppModel {
                     let name = favoriteFolders.first { $0.id == destinationID }?.name ?? target.lastPathComponent
                     addActivity(ActivityEntry(kind: .moved, fileName: url.lastPathComponent, detail: "Moved in Files", destinationID: destinationID,
                                               destinationName: name, receipt: receipt, filePath: receipt.movedURL.path))
-                    if let destinationID, !isFolder(receipt.movedURL) { remember(fileName: url.lastPathComponent, destinationID: destinationID, file: receipt.movedURL) }
+                    if let destinationID, !isFolder(receipt.movedURL), !isProtected(url, isFolder: false) { remember(fileName: url.lastPathComponent, destinationID: destinationID, file: receipt.movedURL) }
                     if previewURL?.standardizedFileURL == url { previewURL = receipt.movedURL }
                 } else {
                     let copy = try withAccess(to: target) { try mover.copy(url, to: target) }

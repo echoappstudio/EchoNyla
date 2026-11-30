@@ -60,7 +60,7 @@ struct PanelView: View {
                             ActivityRow(entry: entry, compact: true)
                         }
                     }
-                    IntelligenceStatus()
+                    IntelligenceStatus(compact: true)
                 }
                 .padding(16)
             }

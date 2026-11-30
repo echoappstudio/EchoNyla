@@ -649,9 +649,12 @@ public struct FileInsight: Codable, Equatable, Sendable {
     public var names: [String]
     public var speech: String
     public var language: String?
+    /// Which model wrote this, and what left the Mac. Nil for insights saved before Claude could answer.
+    public var provenance: AnswerProvenance?
 
     public init(summary: String, proposedName: String? = nil, nameIsSure: Bool = false, destinationID: String? = nil,
-                folderIsSure: Bool = false, reason: String = "", names: [String] = [], speech: String = "", language: String? = nil) {
+                folderIsSure: Bool = false, reason: String = "", names: [String] = [], speech: String = "", language: String? = nil,
+                provenance: AnswerProvenance? = nil) {
         self.summary = summary
         self.proposedName = proposedName
         self.nameIsSure = nameIsSure
@@ -661,6 +664,7 @@ public struct FileInsight: Codable, Equatable, Sendable {
         self.names = names
         self.speech = speech.count > 600 ? String(speech.prefix(600)) + "…" : speech
         self.language = language
+        self.provenance = provenance
     }
 }
 

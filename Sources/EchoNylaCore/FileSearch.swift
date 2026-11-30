@@ -243,3 +243,17 @@ public enum SearchMatch {
         words.map { "“\($0)”" }.joined(separator: ", ")
     }
 }
+
+extension SearchAnswer {
+    /// The model's search terms as a request, kept to what the sentence asked for. The same steps
+    /// for Apple Intelligence and Claude.
+    public func request(for sentence: String) -> FileSearchRequest {
+        let found = SpotlightQuery.kinds(from: kinds)
+        let screenshots = screenshotsOnly || kinds.contains { $0.lowercased().hasPrefix("screenshot") }
+        let request = FileSearchRequest(words: Array(words.prefix(6)), kinds: found.filter { $0 != .image || !screenshots },
+                                        screenshotsOnly: screenshots,
+                                        fromDay: SpotlightQuery.validDay(fromDay), toDay: SpotlightQuery.validDay(toDay),
+                                        source: source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : source.trimmingCharacters(in: .whitespacesAndNewlines))
+        return SpotlightQuery.grounded(request, in: sentence)
+    }
+}

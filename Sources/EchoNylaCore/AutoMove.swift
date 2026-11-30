@@ -41,14 +41,14 @@ public enum AutoMovePolicy {
         if let ai, let destinationID = ai.destinationID, !locked.contains(destinationID) {
             if let local, local.suggestion.destinationID != destinationID {
                 // Two different answers: let the person decide.
-                return .suggest(destinationID: destinationID, reason: "Apple Intelligence: \(ai.reason)")
+                return .suggest(destinationID: destinationID, reason: "\(ai.answeredBy): \(ai.reason)")
             }
             let agreesWithLocal = local?.suggestion.destinationID == destinationID
             let backed = aiHadContentEvidence || agreesWithLocal
             if autoMoveEnabled, ai.isConfident, backed {
-                return .move(destinationID: destinationID, reason: "Apple Intelligence: \(ai.reason)")
+                return .move(destinationID: destinationID, reason: "\(ai.answeredBy): \(ai.reason)")
             }
-            return .suggest(destinationID: destinationID, reason: "Apple Intelligence: \(ai.reason)")
+            return .suggest(destinationID: destinationID, reason: "\(ai.answeredBy): \(ai.reason)")
         }
         if let local {
             return .suggest(destinationID: local.suggestion.destinationID, reason: local.suggestion.reason)
@@ -169,10 +169,14 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
     public var runID: UUID?
     /// What the batch was, like "Checked Bills"; set on the batch's entries.
     public var runTitle: String?
+    /// Which model gave the answer behind this change, and what left the Mac. Nil for your own
+    /// changes and for everything saved before Claude could answer.
+    public var provenance: AnswerProvenance?
 
     public init(id: UUID = UUID(), date: Date = Date(), kind: Kind, fileName: String, detail: String, destinationID: String? = nil,
                 destinationName: String? = nil, receipt: FileMoveReceipt? = nil, filePath: String, proposedName: String? = nil,
-                summary: String? = nil, isUndone: Bool = false, runID: UUID? = nil, runTitle: String? = nil) {
+                summary: String? = nil, isUndone: Bool = false, runID: UUID? = nil, runTitle: String? = nil,
+                provenance: AnswerProvenance? = nil) {
         self.id = id
         self.date = date
         self.kind = kind
@@ -187,6 +191,7 @@ public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
         self.isUndone = isUndone
         self.runID = runID
         self.runTitle = runTitle
+        self.provenance = provenance
     }
 
     /// Newest first, at most `limit` entries; a new suggestion replaces an older one for the same file.

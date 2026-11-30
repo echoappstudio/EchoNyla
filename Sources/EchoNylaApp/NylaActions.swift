@@ -75,7 +75,7 @@ struct SortFilesIntent: AppIntent {
 
 struct DescribeFileIntent: AppIntent {
     static let title: LocalizedStringResource = "What Is This File?"
-    static let description = IntentDescription("Apple Intelligence looks at the file on this Mac and says what it is in one sentence.")
+    static let description = IntentDescription("Apple Intelligence on this Mac, or Claude when you turned it on, looks at the file and says what it is in one sentence. Files in a Never Touch folder only go to Apple Intelligence.")
 
     @Parameter(title: "File", supportedContentTypes: [.item])
     var file: IntentFile
@@ -84,8 +84,13 @@ struct DescribeFileIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
         guard let url = try NylaActions.places(of: [file]).first else { throw NylaActionError("Pick a file.") }
         let model = AppModel.shared
-        if let reason = model.aiUnavailableReason { throw NylaActionError("Apple Intelligence isn't ready. \(reason)") }
-        guard let summary = await model.describe(url) else { throw NylaActionError("Apple Intelligence couldn't tell what this file is.") }
+        if let reason = model.aiUnavailableReason { throw NylaActionError("AI isn't ready. \(reason)") }
+        let appleOnly = model.isProtected(url, isFolder: false)
+        if appleOnly, !model.appleReady {
+            throw NylaActionError("This file is in a Never Touch folder, so only Apple Intelligence on this Mac may look at it, and it isn't available.")
+        }
+        let name = appleOnly ? "Apple Intelligence" : model.modelName
+        guard let summary = await model.describe(url) else { throw NylaActionError("\(name) couldn't tell what this file is.") }
         return .result(value: summary)
     }
 }
@@ -165,7 +170,10 @@ final class NylaServices: NSObject {
             return
         }
         let count = model.sortInBackground(files(on: pasteboard), title: "Sorted from Finder")
-        if count == 0 { error.pointee = "EchoNyla sorts files, not folders." as NSString }
+        if count == 0 {
+            error.pointee = (model.sortLeftProtected > 0 ? "Those files are in a Never Touch folder, so EchoNyla leaves them where they are."
+                             : "EchoNyla sorts files, not folders.") as NSString
+        }
     }
 
     @objc func showInFiles(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {

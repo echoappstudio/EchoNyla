@@ -11,12 +11,12 @@ struct ReorganizeTab: View {
     @State private var confirmUndo = false
 
     var body: some View {
-        Page(title: "Deep Reorganize", subtitle: "Apple Intelligence goes through whole folders. Files it's sure about get a clear name and move into your Sort-into folders by themselves; the rest wait here. Undo All puts everything back.") {
+        Page(title: "Deep Reorganize", subtitle: "\(model.modelName) goes through whole folders. Files it's sure about get a clear name and move into your Sort-into folders by themselves; the rest wait here. Undo All puts everything back.") {
             if let reason = model.aiUnavailableReason {
-                Card { Caption("Deep Reorganize needs Apple Intelligence. \(reason)") }
+                Card { Caption("Deep Reorganize needs Apple Intelligence or Claude. \(reason)") }
             }
-            ReorganizeFoldersCard(skip: false)
-            ReorganizeFoldersCard(skip: true)
+            ReorganizeFoldersCard()
+            neverTouchNote
             targetsNote
             copiesSetting
             controls
@@ -25,6 +25,22 @@ struct ReorganizeTab: View {
             }
             ReorganizeResults(confirmApply: $confirmApply)
         }
+    }
+
+    /// The old "Don't touch" list is now Never Touch, in Folders & Rules, and every feature follows it.
+    private var neverTouchNote: some View {
+        HStack(spacing: 8) {
+            Caption(neverTouchText)
+            Spacer()
+            Button("Never Touch…", systemImage: "hand.raised") { model.selectedTab = .folders }
+                .buttonStyle(.pill)
+        }
+    }
+
+    private var neverTouchText: String {
+        let count = model.neverTouch.folders.count
+        let base = "Never Touch folders and project folders (with .git, Package.swift and the like) are skipped."
+        return count > 0 ? base + " You have \(count) on your list." : base
     }
 
     @ViewBuilder
@@ -88,6 +104,7 @@ struct ReorganizeTab: View {
                 }
                 Caption(progressText)
             }
+            if model.claudeSettings.isOn, model.claudeIsPaused { ClaudeStatusLine(compact: true) }
         }
     }
 
@@ -99,12 +116,15 @@ struct ReorganizeTab: View {
         case (true, false):
             text = "Sure files are moved by themselves; every new name waits on this page. You can pause it. Undo All puts everything back."
         case (false, true):
-            text = "Moving by itself is off in Settings, so files are only renamed when Apple Intelligence is sure; every move waits on this page. Undo All puts everything back."
+            text = "Moving by itself is off in Settings, so files are only renamed when \(model.modelName) is sure; every move waits on this page. Undo All puts everything back."
         case (false, false):
             text = "Moving and renaming by themselves are off in Settings, so nothing changes until you approve it on this page."
         }
         if model.reorganizeRun?.hasChanges == true {
             text += " Starting again replaces the last run's Undo All."
+        }
+        if model.claudeAnswers {
+            text += " Each file it looks at (up to \(ReorganizeScope.fileLimit.formatted())) can be one Claude request, charged to your Anthropic account. \(model.claudeUsageText)"
         }
         return text
     }
@@ -112,7 +132,10 @@ struct ReorganizeTab: View {
     private var skippedText: String {
         let skipped = model.reorganizeSkipped
         let base = "Files it already named, or that you approved or left as they are, are skipped until they change."
-        return skipped > 0 ? base + " Skipped \(skipped) last run." : base
+        var text = skipped > 0 ? base + " Skipped \(skipped) last run." : base
+        let protected = model.reorganizeProtected
+        if protected > 0 { text += " Left \(AppModel.count(protected, "protected item")) alone." }
+        return text
     }
 
     private var progressText: String {
@@ -149,17 +172,15 @@ struct ReorganizeTab: View {
     }
 }
 
-/// The folders to go through, or the folders to leave alone.
+/// The folders to go through. The ones to leave alone are Never Touch, in Folders & Rules.
 struct ReorganizeFoldersCard: View {
     @Environment(AppModel.self) private var model
-    let skip: Bool
 
     var body: some View {
-        let folders = skip ? model.reorganizeSkipFolders : model.reorganizeFolders
-        GroupBox(skip ? "Don't touch" : "Go through these folders") {
+        let folders = model.reorganizeFolders
+        GroupBox("Go through these folders") {
             VStack(alignment: .leading, spacing: 8) {
-                Caption(skip ? "Nothing in these folders, or in folders inside them, is renamed or moved."
-                        : "Every file in these folders and the folders inside them, up to \(ReorganizeScope.fileLimit) files a run.")
+                Caption("Every file in these folders and the folders inside them, up to \(ReorganizeScope.fileLimit) files a run.")
                 ForEach(folders) { folder in
                     HStack(spacing: 8) {
                         Image(nsImage: NSWorkspace.shared.icon(for: .folder))
@@ -170,18 +191,20 @@ struct ReorganizeFoldersCard: View {
                             .lineLimit(1)
                             .truncationMode(.head)
                         Spacer()
-                        Button("Remove") { model.removeReorganizeFolder(path: folder.path, skip: skip) }
+                        if model.isProtected(URL(fileURLWithPath: folder.path), isFolder: true) {
+                            Caption("Protected, skipped")
+                                .help("This folder is in Never Touch (Folders & Rules), so Deep Reorganize leaves it alone.")
+                        }
+                        Button("Remove") { model.removeReorganizeFolder(path: folder.path) }
                             .buttonStyle(.borderless)
                             .disabled(model.isReorganizing)
                     }
                 }
                 HStack(spacing: 8) {
-                    if !skip {
-                        ForEach(quickFolders, id: \.self) { url in
-                            Button(url.lastPathComponent, systemImage: "plus") { model.addReorganizeFolder(url, skip: false) }
-                        }
+                    ForEach(quickFolders, id: \.self) { url in
+                        Button(url.lastPathComponent, systemImage: "plus") { model.addReorganizeFolder(url) }
                     }
-                    Button("Add Folder…", systemImage: "folder.badge.plus") { model.addReorganizeFolder(skip: skip) }
+                    Button("Add Folder…", systemImage: "folder.badge.plus") { model.addReorganizeFolder() }
                 }
                 .buttonStyle(.pill)
                 .disabled(model.isReorganizing)

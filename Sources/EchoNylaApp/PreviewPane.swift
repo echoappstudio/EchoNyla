@@ -182,23 +182,33 @@ struct PreviewPaneContent: View {
     @ViewBuilder
     private var whatItIs: some View {
         let insight = model.insight(for: url)
+        let appleOnly = model.paneUsesApple(url)
+        let asker = appleOnly ? "Apple Intelligence" : model.modelName
         PaneSection("What it is") {
             if let summary = insight?.summary, !summary.isEmpty {
                 Text(summary)
                     .font(.system(size: 12.5))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                ProvenanceLine(provenance: insight?.provenance)
             } else if model.paneReading || model.paneAsking {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Caption(model.paneReading ? "Reading the file…" : "Apple Intelligence is looking at it…")
+                    Caption(model.paneReading ? "Reading the file…" : "\(asker) is looking at it…")
                 }
+            } else if !appleOnly, model.claudeAnswers, model.paneAskedPath != url.path {
+                // Claude doesn't look by itself here: each look is billed to your key.
+                Button("Ask \(model.modelName) What It Is", systemImage: "sparkles") { model.askAboutFileInPane(url) }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+            } else if appleOnly, !model.appleReady {
+                Caption("This file is in a Never Touch folder, so only Apple Intelligence describes it, on this Mac. It isn't available right now.")
             } else if let reason = model.aiUnavailableReason {
-                Caption("Apple Intelligence can describe files once it's on. \(reason)")
+                Caption("Apple Intelligence or Claude can describe files once one is on. \(reason)")
             } else {
-                Caption("Apple Intelligence couldn't tell what this file is.")
+                Caption("\(asker) couldn't tell what this file is.")
             }
-            if model.aiReady, insight != nil, !model.paneAsking {
+            if appleOnly ? model.appleReady : model.aiReady, insight != nil, !model.paneAsking {
                 Button("Ask Again") { model.askAgainForPane() }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -210,7 +220,7 @@ struct PreviewPaneContent: View {
     private var suggestions: some View {
         let insight = model.insight(for: url)
         let suggestion = model.quickSuggestion(for: url)
-        let name = insight?.proposedName.flatMap { $0 == url.lastPathComponent ? nil : $0 }
+        let name = model.isProtected(url, isFolder: false) ? nil : insight?.proposedName.flatMap { $0 == url.lastPathComponent ? nil : $0 }
         if name != nil || suggestion != nil {
             PaneSection("Suggestions") {
                 if let name, let insight {

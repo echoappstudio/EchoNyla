@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Network
 import Observation
 import EchoNylaCore
 
@@ -97,8 +98,27 @@ final class AppModel {
     static let shared = AppModel()
 
     var favoriteFolders: [FavoriteFolder] = [] {
-        didSet { favoriteURLCache = nil }
+        didSet {
+            favoriteURLCache = nil
+            protectedFavoriteCache = nil
+        }
     }
+    /// Never Touch: your folders, the project folders found so far, and the ones you allowed anyway.
+    /// Nothing protected is renamed or moved by itself, or read for Apple Intelligence.
+    private(set) var neverTouch = NeverTouchSettings() {
+        didSet {
+            guard neverTouch != oldValue else { return }
+            if neverTouch.folders != oldValue.folders || neverTouch.allowed != oldValue.allowed {
+                neverTouchChecker = nil
+                protectedFavoriteCache = nil
+            }
+            neverTouch.save(to: defaults)
+        }
+    }
+    @ObservationIgnored private var neverTouchChecker: NeverTouch?
+    @ObservationIgnored private var neverTouchCheckedAt = Date.distantPast
+    /// Favorite folders inside a protected folder, by id: they get no files by themselves.
+    @ObservationIgnored var protectedFavoriteCache: [String: NeverTouchReason]?
     private(set) var rules: [DestinationRule] = []
     private(set) var learning: [LearningRecord] = []
     /// Moves EchoNyla made by itself that you undid: like ones wait for you next time.
@@ -119,6 +139,10 @@ final class AppModel {
     var selectedGroupIDs: Set<String> = []
     private(set) var minimumRelatedFileCount: Int = FolderGroupingSettings.defaultMinimumRelatedFiles
     private(set) var cleanupProgress: String?
+    /// Why the folder on screen is left alone (Never Touch), or nil.
+    private(set) var cleanupProtection: NeverTouchReason?
+    /// Protected files Clean Up left out of the folder on screen.
+    private(set) var cleanupProtectedCount = 0
     private var aiGroups: [FolderGroup] = []
     /// Folders you cleaned, newest first; the first is where Clean Up starts after a relaunch.
     private(set) var recentCleanupFolders: [URL] = []
@@ -133,12 +157,13 @@ final class AppModel {
 
     // Deep Reorganize.
     private(set) var reorganizeFolders: [ReorganizeFolder] = []
-    private(set) var reorganizeSkipFolders: [ReorganizeFolder] = []
     private(set) var reorganizeStatus: ReorganizeStatus = .idle
     private(set) var reorganizeDone = 0
     private(set) var reorganizeTotal = 0
     /// Files the latest run left out because they were already looked at.
     private(set) var reorganizeSkipped = 0
+    /// Protected folders and files (Never Touch) the latest run left out.
+    private(set) var reorganizeProtected = 0
     private(set) var reorganizeCurrent: String?
     private(set) var reorganizeTimeLeft: String?
     private(set) var reorganizeItems: [ReorganizeItem] = []
@@ -177,7 +202,11 @@ final class AppModel {
 
     var aiEnabled: Bool {
         get { storedAIEnabled }
-        set { storedAIEnabled = newValue; defaults.set(newValue, forKey: Keys.aiEnabled) }
+        set {
+            storedAIEnabled = newValue
+            defaults.set(newValue, forKey: Keys.aiEnabled)
+            Task { await pushClaudeSettings() }
+        }
     }
     var readContents: Bool {
         get { storedReadContents }
@@ -240,7 +269,8 @@ final class AppModel {
         static let modelChoice = "EchoNyla.ai.model.v1"
         static let confidenceBar = "EchoNyla.ai.bar.v1"
         static let reorganizeFolders = "EchoNyla.reorganize.folders.v1"
-        static let reorganizeSkipFolders = "EchoNyla.reorganize.skip.v1"
+        /// Deep Reorganize's old "Don't touch" list: merged into Never Touch once, kept for a downgrade.
+        static let reorganizeSkipFolders = NeverTouchSettings.legacyReorganizeKey
         static let previewPane = "EchoNyla.previewPane.shown.v1"
         static let trashExactCopies = "EchoNyla.reorganize.trashCopies.v1"
         static let filesSort = "EchoNyla.files.sort.v1"
@@ -250,7 +280,7 @@ final class AppModel {
         static let filesShowsHidden = "EchoNyla.files.showsHidden.v1"
     }
 
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let folderGroupingSettings: FolderGroupingSettings
     @ObservationIgnored let fileManager = FileManager.default
     @ObservationIgnored let mover = FileMoveService()
@@ -287,7 +317,9 @@ final class AppModel {
     @ObservationIgnored private var watchQueue: [URL] = []
     @ObservationIgnored private var isProcessingQueue = false
     /// The batch the queued files belong to (several files dropped at once), for Undo All.
-    @ObservationIgnored private var queueRun: (id: UUID, title: String)?
+    /// The batch (Shortcuts, Services, several dropped files) each queued file belongs to, by path, so
+    /// files arriving in a watched folder meanwhile, or a second batch, don't join its Undo All.
+    @ObservationIgnored private var queueRuns: [String: (id: UUID, title: String)] = [:]
     /// Files EchoNyla put back or renamed itself; watching never acts on them again.
     @ObservationIgnored var handledPaths: Set<String> = []
     /// Where files EchoNyla itself moved or renamed came from, so their leaving a watched folder is
@@ -336,8 +368,55 @@ final class AppModel {
         didSet { defaults.set(trashExactCopies, forKey: Keys.trashExactCopies) }
     }
 
+    // MARK: Claude (set in AppModel+Claude.swift)
+
+    /// Apple Intelligence, for the router and for questions only Apple may answer.
+    @ObservationIgnored let apple: AppleAnswerer
+    /// Chooses Claude or Apple for every question.
+    @ObservationIgnored let router: ClaudeRouter
+    /// Off unless you turn Claude on. The key is never here: it's in the Keychain.
+    var claudeSettings: ClaudeSettings
+    @ObservationIgnored var claudeKey: ClaudeAPIKey?
+    var claudeHasKey = false
+    /// The saved model list and when it was fetched.
+    var claudeModels: [ClaudeModelInfo]
+    var claudeModelsFetchedAt: Date?
+    /// Mirrors of the router, updated after each question and each change.
+    var claudeStatus: ClaudeStatus = .off
+    var claudeLastFailure: ClaudeFailure?
+    var claudeLedger: ClaudeUsageLedger
+    /// Why the model list couldn't be refreshed, or nil.
+    var claudeModelsNote: String?
+    var claudeRefreshingModels = false
+    /// A Keychain problem with saving or removing the key (never the key itself).
+    var claudeKeyMessage: String?
+    @ObservationIgnored var claudeWakeTask: Task<Void, Never>?
+    @ObservationIgnored var claudeSyncCount = 0
+    /// Claude's answers for this session, by file and question, so the same file isn't sent (and
+    /// billed) again when Clean Up rescans, Check Folder runs again or the file was just moved.
+    @ObservationIgnored var claudeAnswerMemory: [String: Routed<ModelAnswer>] = [:]
+    @ObservationIgnored var claudeAnswerOrder: [String] = []
+    /// Names offered after a move are looked at one file at a time, not all at once.
+    @ObservationIgnored var enrichTail: Task<Void, Never>?
+    /// Which learning run is current, so a cancelled one that's still finishing its file can't take
+    /// the next folder or clear the new run's progress.
+    @ObservationIgnored var folderLearnToken = UUID()
+    /// Watches for the Mac coming back online, so Claude doesn't wait out the rest of a pause.
+    @ObservationIgnored var networkWatch: NWPathMonitor?
+    /// The file you asked Claude about in the preview pane (it doesn't ask by itself: each look is billed).
+    var paneAskedPath: String?
+
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        let apple = AppleAnswerer()
+        let ledger = Self.loadClaudeLedger()
+        self.apple = apple
+        router = ClaudeRouter(client: ClaudeClient(), apple: apple, ledger: ledger)
+        claudeLedger = ledger
+        claudeSettings = Self.loadClaudeSettings(from: defaults)
+        let cache = Self.loadClaudeModels()
+        claudeModels = cache?.models ?? []
+        claudeModelsFetchedAt = cache?.fetchedAt
         let groupingSettings = FolderGroupingSettings(defaults: defaults)
         folderGroupingSettings = groupingSettings
         func flag(_ key: String) -> Bool { defaults.object(forKey: key) as? Bool ?? true }
@@ -366,7 +445,7 @@ final class AppModel {
         // Test on My Files used to change the bar; it's fixed again now that the test is gone.
         defaults.removeObject(forKey: Keys.confidenceBar)
         reorganizeFolders = Self.decode([ReorganizeFolder].self, key: Keys.reorganizeFolders, defaults: defaults) ?? []
-        reorganizeSkipFolders = Self.decode([ReorganizeFolder].self, key: Keys.reorganizeSkipFolders, defaults: defaults) ?? []
+        neverTouch = NeverTouchSettings.load(from: defaults)
         reorganizeRun = ReorganizeRun.load()
         reviewedFiles = ReviewedFiles.load()
         reviewedCount = reviewedFiles.count
@@ -384,6 +463,7 @@ final class AppModel {
     }
 
     func start() {
+        startClaude()
         restartWatching()
         refreshTidyReminder()
         tidyTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
@@ -391,8 +471,13 @@ final class AppModel {
         }
     }
 
+    /// The favorite folders files may go to. A favorite inside a folder on your Never Touch list is
+    /// left out, so nothing is sorted into it by itself (you can still drop files on it). One inside
+    /// a project EchoNyla found by itself (a git repo, an Obsidian vault) still gets files: you chose
+    /// it. Nothing already in it is renamed, moved out or sent to Claude.
     var destinations: [Destination] {
-        favoriteFolders.map {
+        let protected = protectedFavorites
+        return favoriteFolders.filter { protected[$0.id]?.blocksSorting != true }.map {
             Destination(id: $0.id, name: $0.name, purpose: $0.purpose, sortsInto: $0.isSortTarget, learnedWords: $0.learnedWords ?? [])
         }
     }
@@ -409,14 +494,22 @@ final class AppModel {
         SuggestionEngine.ruleLockedDestinationIDs(rules: rules, destinations: destinations)
     }
 
-    /// nil when Apple Intelligence can be used; otherwise why not.
+    /// nil when a model can answer (Apple Intelligence, or Claude when it's on and working);
+    /// otherwise why not.
     var aiUnavailableReason: String? {
         if !aiEnabled { return "AI is turned off in EchoNyla's settings." }
-        return OnDeviceModel.unavailableReason
+        if claudeAnswers { return nil }
+        guard let apple = OnDeviceModel.unavailableReason else { return nil }
+        // Claude is chosen but can't answer right now (paused, no key): say that, not only Apple's reason.
+        if claudeSettings.isOn, let claude = claudeStatusText { return claude }
+        return apple
     }
 
-    /// The model's name, for reasons and status lines.
-    let modelName = "Apple Intelligence"
+    /// The name of the model that answers now, for reasons and status lines: the Claude model when
+    /// Claude is on and working, otherwise Apple Intelligence.
+    var modelName: String {
+        claudeAnswers ? (claudeModel?.name ?? "Claude") : "Apple Intelligence"
+    }
 
     var aiReady: Bool { aiUnavailableReason == nil }
 
@@ -518,12 +611,15 @@ final class AppModel {
         guard aiReady, !folderLearnQueue.contains(id), learningFolderID != id else { return }
         folderLearnQueue.append(id)
         guard folderLearnTask == nil else { return }
+        let token = UUID()
+        folderLearnToken = token
         folderLearnTask = Task {
-            while !folderLearnQueue.isEmpty {
+            while !Task.isCancelled, folderLearnToken == token, !folderLearnQueue.isEmpty {
                 let next = folderLearnQueue.removeFirst()
                 learningFolderID = next
                 await learn(folderID: next)
             }
+            guard folderLearnToken == token else { return }
             learningFolderID = nil
             folderLearnProgress = nil
             folderLearnTask = nil
@@ -531,6 +627,7 @@ final class AppModel {
     }
 
     func cancelFolderLearning() {
+        folderLearnToken = UUID()
         folderLearnQueue = []
         folderLearnTask?.cancel()
         folderLearnTask = nil
@@ -540,6 +637,12 @@ final class AppModel {
 
     private func learn(folderID id: String) async {
         guard let folder = favoriteFolders.first(where: { $0.id == id }), let url = resolvedURL(for: id) else { return }
+        // A protected folder's files are never read for a model.
+        if let reason = protection(for: url, isFolder: true) {
+            rememberProtectedFolders()
+            statusMessage = "EchoNyla doesn't learn from \(folder.name) because \(Self.protectionText(reason))."
+            return
+        }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let files = looseFiles(in: url, limit: FolderProfile.sampleSize)
@@ -549,16 +652,20 @@ final class AppModel {
         }
         var descriptions: [String] = []
         var samples: [String] = []
-        let preparer = FilePreparer(readContents: readContents)
+        let preparer = FilePreparer(readContents: readContents, seesPictures: picturesWanted())
         let instructions = ModelPrompt.instructions(destinations: [], locked: [])
-        let warm = OnDeviceModel.warmUp(instructions: instructions)
+        let warm = warmUpModel(instructions: instructions)
         for (number, file) in files.enumerated() {
-            if Task.isCancelled { return }
+            if Task.isCancelled || !aiReady { return }
+            // The folder may have become protected (or a project) while this ran: stop sending its files.
+            if let reason = protection(for: file, isFolder: false) {
+                statusMessage = "Stopped learning from \(folder.name) because \(Self.protectionText(reason))."
+                return
+            }
             folderLearnProgress = "Learning \(folder.name): \(number + 1) of \(files.count)…"
             let prepared = await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil)
-            let question = OnDeviceModel.FileQuestion(facts: prepared.facts, picture: prepared.picture, instructions: instructions,
-                                                      folderNames: [], currentFolderName: nil, examples: [])
-            guard let answer = try? await OnDeviceModel.ask(question) else { continue }
+            guard let answer = await askModel(prepared, url: file, instructions: instructions, folderNames: [], currentFolderName: nil,
+                                              examples: [])?.value else { continue }
             descriptions.append(answer.whatItIs)
             samples.append(answer.whatItIs + " " + answer.name)
         }
@@ -566,7 +673,7 @@ final class AppModel {
         guard !Task.isCancelled, descriptions.count >= FolderProfile.minimumFiles else { return }
         folderLearnProgress = "Writing a note for \(folder.name)…"
         let prompt = FolderProfile.notePrompt(folderName: folder.name, descriptions: descriptions)
-        let reply = try? await OnDeviceModel.learnedNote(prompt)
+        let reply = await askFolderNote(prompt, learned: true)?.value
         guard let index = favoriteFolders.firstIndex(where: { $0.id == id }) else { return }
         favoriteFolders[index].learnedWords = FolderProfile.words(samples: samples)
         favoriteFolders[index].learnedAt = Date()
@@ -628,6 +735,13 @@ final class AppModel {
     }
 
     private func handleDrop(_ url: URL) async {
+        _ = freshProtector()
+        // A protected file isn't read or sorted by itself; you can still pick a folder for it.
+        if let reason = protection(for: url) {
+            pending = PendingFile(url: url, suggestionID: nil, reason: "Protected: \(Self.protectionText(reason)). Pick a folder yourself.",
+                                  proposedName: nil, summary: nil, isThinking: false)
+            return
+        }
         let result = await evaluate(url)
         guard pending?.url == url else { return }
         switch result.decision {
@@ -652,25 +766,40 @@ final class AppModel {
             return
         }
         guard !destinations.isEmpty else {
-            userError = "Add a favorite folder first (Folders & Rules)."
+            userError = favoriteFolders.isEmpty ? "Add a favorite folder first (Folders & Rules)."
+                : "Your favorite folders are all inside Never Touch folders, so nothing can be sorted into them. See Folders & Rules."
             return
         }
         sortInBackground(files, title: "Sorted \(files.count) dropped files")
     }
+
+    /// Protected files (Never Touch) the latest `sortInBackground` left where they are.
+    @ObservationIgnored private(set) var sortLeftProtected = 0
 
     /// Files handed over by Shortcuts or Finder's Services menu: each is handled like a new file in a
     /// watched folder, so the ones it's sure about move and the rest wait in Activity. Returns how
     /// many were queued.
     @discardableResult
     func sortInBackground(_ urls: [URL], title: String) -> Int {
-        let files = urls.filter { $0.isFileURL && fileManager.fileExists(atPath: $0.path) && !isFolder($0) }
-        guard !files.isEmpty, !destinations.isEmpty else { return 0 }
+        _ = freshProtector()
+        let existing = urls.filter { $0.isFileURL && fileManager.fileExists(atPath: $0.path) && !isFolder($0) }
+        // Protected files (Never Touch) are left where they are.
+        let files = existing.filter { !isProtected($0, isFolder: false) }
+        let protected = existing.count - files.count
+        sortLeftProtected = protected
+        if protected > 0 { rememberProtectedFolders() }
+        guard !files.isEmpty, !destinations.isEmpty else {
+            if protected > 0 { statusMessage = "Left \(Self.count(protected, "protected file")) alone." }
+            return 0
+        }
+        let run = (id: UUID(), title: title)
         for url in files {
             handledPaths.insert(url.path)
             watchQueue.append(url)
+            queueRuns[url.path] = run
         }
-        queueRun = (UUID(), title)
         statusMessage = "Sorting \(files.count) file\(files.count == 1 ? "" : "s"). Results appear in Activity."
+            + (protected > 0 ? " Left \(Self.count(protected, "protected file")) alone." : "")
         processWatchQueue()
         return files.count
     }
@@ -679,9 +808,11 @@ final class AppModel {
     /// when Apple Intelligence is off or can't tell.
     func describe(_ url: URL) async -> String? {
         if let known = insight(for: url)?.summary, !known.isEmpty { return known }
-        guard aiReady else { return nil }
+        // A file in a Never Touch folder is only ever looked at by Apple Intelligence, on this Mac.
+        let appleOnly = isProtected(url, isFolder: false)
+        guard appleOnly ? appleReady : aiReady else { return nil }
         let facts = await FileInspector.facts(for: url, readContents: readContents)
-        let summary = await judge(url, facts: facts)?.decision.summary ?? ""
+        let summary = await judge(url, facts: facts, appleOnly: appleOnly)?.decision.summary ?? ""
         return summary.isEmpty ? nil : summary
     }
 
@@ -694,8 +825,10 @@ final class AppModel {
         for url in files {
             handledPaths.insert(url.path)
             if pending?.url == url { pending = nil }
+            // A file from a Never Touch folder isn't kept as an example: its name would reach Claude later.
+            let fromProtected = isProtected(url, isFolder: false)
             performMove(url, to: destinationID, kind: .moved, detail: "Dropped on \(name)", ai: nil, enrich: true)
-            remember(fileName: url.lastPathComponent, destinationID: destinationID)
+            if !fromProtected { remember(fileName: url.lastPathComponent, destinationID: destinationID) }
         }
         if files.count > 1 { statusMessage = "Moved \(files.count) files to \(name)." }
     }
@@ -727,7 +860,8 @@ final class AppModel {
         pending = nil
         performMove(source, to: destinationID, kind: .moved,
                     detail: wasSuggested ? (current.reason ?? "Your choice") : "Your choice", ai: nil, enrich: false)
-        remember(fileName: source.lastPathComponent, destinationID: destinationID)
+        // A file from a Never Touch folder isn't kept as an example: its name would reach Claude later.
+        if !isProtected(current.url, isFolder: false) { remember(fileName: source.lastPathComponent, destinationID: destinationID) }
     }
 
     /// Set from the panel's "Rename" checkbox; remembered until you change it.
@@ -740,21 +874,44 @@ final class AppModel {
     @discardableResult
     private func performMove(_ source: URL, to destinationID: String, kind: ActivityEntry.Kind, detail: String,
                              ai: FileDecision?, enrich: Bool, notify: Bool = false, runID: UUID? = nil, runTitle: String? = nil) -> UUID? {
+        if kind == .autoMoved {
+            // Checked again here: a model answer can take seconds, and in that time the file may have
+            // moved on, its folder or the target may have become protected, or the favorite may have
+            // been removed or set to "Just for dragging". A move by itself then doesn't happen.
+            guard fileManager.fileExists(atPath: source.path),
+                  destinations.contains(where: { $0.id == destinationID }),
+                  !isProtected(source, isFolder: false),
+                  let target = resolvedURL(for: destinationID), !blocksSorting(into: target) else { return nil }
+        }
         guard let destination = resolvedURL(for: destinationID) else {
             userError = "That favorite folder can't be found anymore. Add it again in Folders & Rules."
             return nil
         }
+        // A file that leaves or enters a Never Touch folder is moved as asked, but never read or
+        // renamed by itself afterwards.
+        let touchesProtected = enrich && (isProtected(source, isFolder: false) || isProtected(destination, isFolder: true))
         do {
             let receipt = try move(source, into: destination)
-            saveLastMove(MoveBatchReceipt(moves: [receipt]))
+            // A move made by itself doesn't take Undo Last Move from a batch you just approved
+            // (Clean Up, several files); it can still be undone from Activity.
+            if kind != .autoMoved || (lastMove?.moves.count ?? 0) <= 1 { saveLastMove(MoveBatchReceipt(moves: [receipt])) }
             let name = destinationName(for: destinationID) ?? destination.lastPathComponent
             let entry = ActivityEntry(kind: kind, fileName: source.lastPathComponent, detail: detail, destinationID: destinationID,
                                       destinationName: name, receipt: receipt, filePath: receipt.movedURL.path,
-                                      proposedName: ai?.proposedName, summary: ai?.summary, runID: runID, runTitle: runTitle)
+                                      proposedName: ai?.proposedName, summary: ai?.summary, runID: runID, runTitle: runTitle,
+                                      provenance: ai?.provenance)
             addActivity(entry)
             statusMessage = kind == .autoMoved ? "Moved \(source.lastPathComponent) to \(name) automatically." : "Moved to \(name)."
             if notify { Notifier.shared.post(entry, enabled: notificationsEnabled) }
-            if enrich, aiReady { Task { await enrichAfterMove(entry.id, url: receipt.movedURL, destinationID: destinationID) } }
+            if enrich, !touchesProtected, aiReady {
+                // One after another: 300 files sorted by a rule must not become 300 calls at once.
+                let previous = enrichTail
+                let entryID = entry.id, moved = receipt.movedURL
+                enrichTail = Task { @MainActor in
+                    await previous?.value
+                    await enrichAfterMove(entryID, url: moved, destinationID: destinationID)
+                }
+            }
             return entry.id
         } catch {
             userError = "Could not move \(source.lastPathComponent): \(error.localizedDescription)"
@@ -764,14 +921,15 @@ final class AppModel {
 
     /// Renames a file where it is (one that isn't being moved), with Undo. Returns its new address.
     @discardableResult
-    private func renameInPlace(_ url: URL, to name: String, automatic: Bool, runID: UUID? = nil, runTitle: String? = nil) -> URL? {
+    private func renameInPlace(_ url: URL, to name: String, automatic: Bool, runID: UUID? = nil, runTitle: String? = nil,
+                               provenance: AnswerProvenance? = nil) -> URL? {
         do {
             let receipt = try withAccess(to: url.deletingLastPathComponent()) { try mover.rename(url, to: name) }
             handledPaths.insert(receipt.movedURL.path)
             appMovedPaths.insert(url.path)
             let detail = (automatic ? "Renamed by itself to " : "Renamed to ") + receipt.movedURL.lastPathComponent
             addActivity(ActivityEntry(kind: .renamed, fileName: url.lastPathComponent, detail: detail, receipt: receipt,
-                                      filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle))
+                                      filePath: receipt.movedURL.path, runID: runID, runTitle: runTitle, provenance: provenance))
             return receipt.movedURL
         } catch {
             userError = "Could not rename \(url.lastPathComponent): \(error.localizedDescription)"
@@ -782,12 +940,18 @@ final class AppModel {
     /// After a rule or learned pattern moved a file, the model still offers a clearer name, and
     /// applies it by itself when it's sure and the old name said nothing.
     private func enrichAfterMove(_ entryID: UUID, url: URL, destinationID: String) async {
+        // It may wait its turn for a while: skip a file that has since moved, changed or been put back.
+        guard let index = activity.firstIndex(where: { $0.id == entryID }), !activity[index].isUndone,
+              activity[index].filePath == url.path, let before = reviewKey(url) else { return }
+        _ = index
         let facts = await FileInspector.facts(for: url, readContents: readContents)
         guard let judged = await judge(url, facts: facts) else { return }
         let decision = judged.decision
-        guard let index = activity.firstIndex(where: { $0.id == entryID }), !activity[index].isUndone else { return }
+        guard let index = activity.firstIndex(where: { $0.id == entryID }), !activity[index].isUndone,
+              activity[index].filePath == url.path, reviewKey(url) == before else { return }
         activity[index].proposedName = decision.proposedName
         activity[index].summary = decision.summary.isEmpty ? nil : decision.summary
+        activity[index].provenance = decision.provenance
         persist(activity, key: Keys.activity)
         if judged.renamesByItself, decision.proposedName != nil { applyProposedName(entryID, automatic: true) }
     }
@@ -861,15 +1025,28 @@ final class AppModel {
 
     /// Approve All for the waiting names in Activity: each file is renamed where it is; its folder still waits.
     func applyAllWaitingNames() {
+        _ = freshProtector()
         let ids = openSuggestions.filter { $0.proposedName != nil }.map(\.id)
-        for id in ids { applyProposedName(id) }
-        if ids.count > 1 { statusMessage = "Renamed \(ids.count) files." }
+        var renamed = 0
+        for id in ids where applyProposedName(id) { renamed += 1 }
+        let left = ids.count - renamed
+        if ids.count > 1 {
+            statusMessage = "Renamed \(Self.count(renamed, "file"))." + (left > 0 ? " Left \(Self.count(left, "file")) as \(left == 1 ? "it was" : "they were")." : "")
+        }
     }
 
     /// Applies the proposed name to a file in Activity (by itself when `automatic`).
-    func applyProposedName(_ entryID: UUID, automatic: Bool = false) {
-        guard let index = activity.firstIndex(where: { $0.id == entryID }), let name = activity[index].proposedName else { return }
+    @discardableResult
+    func applyProposedName(_ entryID: UUID, automatic: Bool = false) -> Bool {
+        guard let index = activity.firstIndex(where: { $0.id == entryID }), let name = activity[index].proposedName else { return false }
         let url = URL(fileURLWithPath: activity[index].filePath)
+        // A folder may have joined Never Touch (or become a project) since the name was suggested.
+        if let reason = protection(for: url, isFolder: false) {
+            activity[index].proposedName = nil
+            persist(activity, key: Keys.activity)
+            statusMessage = "Left \(url.lastPathComponent) alone: \(Self.protectionText(reason))."
+            return false
+        }
         do {
             let receipt = try withAccess(to: url.deletingLastPathComponent()) { try mover.rename(url, to: name) }
             handledPaths.insert(receipt.movedURL.path)
@@ -885,10 +1062,13 @@ final class AppModel {
             let run = activity[index]
             addActivity(ActivityEntry(kind: .renamed, fileName: url.lastPathComponent,
                                       detail: (automatic ? "Renamed by itself to " : "Renamed to ") + receipt.movedURL.lastPathComponent,
-                                      receipt: receipt, filePath: receipt.movedURL.path, runID: run.runID, runTitle: run.runTitle))
+                                      receipt: receipt, filePath: receipt.movedURL.path, runID: run.runID, runTitle: run.runTitle,
+                                      provenance: run.provenance))
             statusMessage = "Renamed to \(receipt.movedURL.lastPathComponent)."
+            return true
         } catch {
             userError = "Could not rename \(url.lastPathComponent): \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -904,6 +1084,7 @@ final class AppModel {
         if let moved = activity.first, moved.kind == .moved, moved.fileName == entry.fileName {
             activity[0].proposedName = entry.proposedName
             activity[0].summary = entry.summary
+            activity[0].provenance = entry.provenance
             persist(activity, key: Keys.activity)
         }
         remember(fileName: url.lastPathComponent, destinationID: target)
@@ -982,25 +1163,28 @@ final class AppModel {
     /// Apple Intelligence's checked answer about one file: a folder only when it's sure about one you
     /// described and the safety net passes, a clearer name, and a summary. On macOS 27 it also looks
     /// at a picture of the file when its words don't say enough. `currentFolderName` is for Check This Folder.
-    func judge(_ url: URL, facts: FileFacts, currentFolderName: String? = nil) async -> ModelDecision? {
-        let picture = OnDeviceModel.seesPictures && PictureNeed.wanted(facts) ? await FileInspector.picture(for: url, readContents: readContents) : nil
-        let prepared = PreparedFile(facts: facts, picture: picture, captured: FileInspector.creationDate(of: url))
-        return await judge(url, prepared: prepared, currentFolderName: currentFolderName)
+    /// `appleOnly`: a file in a Never Touch folder you asked about yourself goes to Apple Intelligence
+    /// on this Mac, never to Claude.
+    func judge(_ url: URL, facts: FileFacts, currentFolderName: String? = nil, appleOnly: Bool = false) async -> ModelDecision? {
+        let prepared = await PreparedFile.make(url, facts: facts, readContents: readContents, seesPictures: picturesWanted(appleOnly: appleOnly))
+        return await judge(url, prepared: prepared, currentFolderName: currentFolderName, appleOnly: appleOnly)
     }
 
     /// `judge` for a file whose facts and picture were read ahead (`FilePreparer`).
-    private func judge(_ url: URL, prepared: PreparedFile, currentFolderName: String? = nil) async -> ModelDecision? {
-        guard aiReady else { return nil }
+    private func judge(_ url: URL, prepared: PreparedFile, currentFolderName: String? = nil, appleOnly: Bool = false) async -> ModelDecision? {
+        // Whatever the caller checked, a file in a Never Touch folder never reaches Claude.
+        let appleOnly = appleOnly || isProtected(url, isFolder: false)
+        guard appleOnly ? appleReady : aiReady else { return nil }
         let facts = prepared.facts
         let locked = lockedDestinationIDs
         let examples = DecisionPrompt.examples(learning: learning, destinations: destinations, locked: locked, leavingOut: facts.fileName,
                                                about: facts)
-        let question = OnDeviceModel.FileQuestion(facts: facts, picture: prepared.picture, instructions: batchInstructions,
-                                                  folderNames: AIFolders.choosable(destinations, locked: locked).map(\.name),
-                                                  currentFolderName: currentFolderName, examples: examples)
-        guard let answer = try? await OnDeviceModel.ask(question) else { return nil }
-        var checked = ModelDecisionCheck.check(answer, facts: facts, destinations: destinations, locked: locked, bar: confidenceBar,
+        guard let routed = await askModel(prepared, url: url, instructions: batchInstructions,
+                                          folderNames: AIFolders.choosable(destinations, locked: locked).map(\.name),
+                                          currentFolderName: currentFolderName, examples: examples, appleOnly: appleOnly) else { return nil }
+        var checked = ModelDecisionCheck.check(routed.value, facts: facts, destinations: destinations, locked: locked, bar: confidenceBar,
                                                captured: prepared.captured)
+        checked.decision.provenance = routed.provenance
         if !autoRename { checked.renamesByItself = false }
         rememberInsight(checked, facts: facts, url: url)
         return checked
@@ -1011,25 +1195,34 @@ final class AppModel {
         ModelPrompt.instructions(destinations: destinations, locked: lockedDestinationIDs)
     }
 
-    /// Loads Apple Intelligence before a batch of files. Keep it until the batch is done.
-    private func warmUpModel() -> AnyObject? {
-        guard aiReady else { return nil }
-        return OnDeviceModel.warmUp(instructions: batchInstructions)
+    /// Loads Apple Intelligence before a batch of files, only when it's the model that will answer
+    /// (Claude off, or paused or not set up). Keep it until the batch is done.
+    private func warmUpModel(instructions: String? = nil) -> AnyObject? {
+        guard appleAnswers else { return nil }
+        return OnDeviceModel.warmUp(instructions: instructions ?? batchInstructions)
     }
 
     /// "What is this file?" for any file.
     func explain(_ url: URL) {
         let key = url.path
-        guard aiReady, !explaining.contains(key) else { return }
+        // A file in a Never Touch folder is only ever looked at by Apple Intelligence, on this Mac.
+        let appleOnly = isProtected(url, isFolder: false)
+        guard !explaining.contains(key) else { return }
+        if appleOnly, !appleReady {
+            explanations[key] = "This file is in a Never Touch folder, so only Apple Intelligence on this Mac may look at it, and it isn't available."
+            return
+        }
+        guard aiReady else { return }
         explaining.insert(key)
+        let name = appleOnly ? "Apple Intelligence" : modelName
         Task {
             let facts = await FileInspector.facts(for: url, readContents: readContents)
-            let answer = await judge(url, facts: facts)?.decision
+            let answer = await judge(url, facts: facts, appleOnly: appleOnly)?.decision
             explaining.remove(key)
             if let summary = answer?.summary, !summary.isEmpty {
                 explanations[key] = summary
             } else {
-                explanations[key] = "\(modelName) couldn't tell what this file is."
+                explanations[key] = "\(name) couldn't tell what this file is."
             }
         }
     }
@@ -1139,6 +1332,7 @@ final class AppModel {
 
     private func pollWatchedFolders() {
         let now = Date()
+        var foundProtected = false
         for folder in watchedFolderURLs() {
             var state = watchStates[folder.path] ?? FolderWatchState()
             let ready = state.update(snapshots(of: folder), now: now)
@@ -1146,9 +1340,15 @@ final class AppModel {
             learnFromFinderMoves(state.departed)
             for path in ready where !handledPaths.contains(path) {
                 handledPaths.insert(path)
+                // Protected files (Never Touch) are never read or moved by themselves.
+                if protector.isProtected(URL(fileURLWithPath: path), isFolder: false) {
+                    foundProtected = true
+                    continue
+                }
                 watchQueue.append(URL(fileURLWithPath: path))
             }
         }
+        if foundProtected { rememberProtectedFolders() }
         processWatchQueue()
         scheduleNextWatchCheck()
     }
@@ -1200,18 +1400,19 @@ final class AppModel {
         Task {
             while !watchQueue.isEmpty {
                 let url = watchQueue.removeFirst()
+                let run = queueRuns.removeValue(forKey: url.path)
                 guard fileManager.fileExists(atPath: url.path) else { continue }
-                await handleNewFile(url)
+                await handleNewFile(url, run: run)
             }
-            queueRun = nil
             isProcessingQueue = false
         }
     }
 
-    private func handleNewFile(_ url: URL) async {
-        guard !destinations.isEmpty else { return }
+    private func handleNewFile(_ url: URL, run: (id: UUID, title: String)?) async {
+        guard !destinations.isEmpty, !isProtected(url, isFolder: false) else { return }
         let result = await evaluate(url)
-        let run = queueRun
+        // Something else may have moved, renamed or protected it while the model was thinking.
+        guard fileManager.fileExists(atPath: url.path), !isProtected(url, isFolder: false) else { return }
         switch result.decision {
         case .move(let destinationID, let reason):
             let entryID = performMove(url, to: destinationID, kind: .autoMoved, detail: reason, ai: result.ai, enrich: result.ai == nil,
@@ -1222,14 +1423,16 @@ final class AppModel {
             var file = url
             var renamed = false
             if result.renamesByItself, let name = result.ai?.proposedName,
-               let newURL = renameInPlace(url, to: name, automatic: true, runID: run?.id, runTitle: run?.title) {
+               let newURL = renameInPlace(url, to: name, automatic: true, runID: run?.id, runTitle: run?.title,
+                                          provenance: result.ai?.provenance) {
                 file = newURL
                 renamed = true
             }
             guard destinationID != nil || (!renamed && result.ai?.proposedName != nil) else { return }
             let entry = ActivityEntry(kind: .suggested, fileName: file.lastPathComponent, detail: reason, destinationID: destinationID,
                                       destinationName: destinationName(for: destinationID), filePath: file.path,
-                                      proposedName: renamed ? nil : result.ai?.proposedName, summary: result.ai?.summary)
+                                      proposedName: renamed ? nil : result.ai?.proposedName, summary: result.ai?.summary,
+                                      provenance: result.ai?.provenance)
             addActivity(entry)
             Notifier.shared.post(entry, enabled: notificationsEnabled)
         case .skip:
@@ -1269,17 +1472,31 @@ final class AppModel {
         let title = ids.count == 1 ? "Checked \(destinationName(for: ids[0]) ?? "a folder")" : "Checked your folders"
         var moved = 0
         var renamed = 0
+        var protectedSkipped = 0
+        var stoppedBecause: String?
         for id in ids {
+            if stoppedBecause != nil { break }
             guard let folder = favoriteFolders.first(where: { $0.id == id }), let folderURL = resolvedURL(for: id) else { continue }
+            // A protected folder (Never Touch) isn't checked: its files are never read, renamed or moved by themselves.
+            if isProtected(folderURL, isFolder: true) {
+                protectedSkipped += 1
+                continue
+            }
             let access = folderURL.startAccessingSecurityScopedResource()
             defer { if access { folderURL.stopAccessingSecurityScopedResource() } }
             // Files checked before that belong where they are and kept their name aren't checked again.
-            let files = looseFiles(in: folderURL, limit: 60).filter { !wasReviewed($0) }
-            let preparer = FilePreparer(readContents: readContents)
+            let files = looseFiles(in: folderURL, limit: 60).filter { !wasReviewed($0) && !isProtected($0, isFolder: false) }
+            let preparer = FilePreparer(readContents: readContents, seesPictures: picturesWanted())
             let warm = warmUpModel()
             defer { withExtendedLifetime(warm) {} }
             for (number, file) in files.enumerated() {
                 if Task.isCancelled { break }
+                // Claude paused (out of credits, offline) on a Mac without Apple Intelligence: stop
+                // here rather than skip every file that's left. Running it again picks up the rest.
+                if !aiReady {
+                    stoppedBecause = aiUnavailableReason ?? "No AI model can answer right now."
+                    break
+                }
                 folderCheckProgress = "Checking \(folder.name): \(number + 1) of \(files.count)…"
                 let prepared = await preparer.prepare(file, next: files.indices.contains(number + 1) ? files[number + 1] : nil)
                 guard !Task.isCancelled, let judged = await judge(file, prepared: prepared, currentFolderName: folder.name) else { continue }
@@ -1296,7 +1513,8 @@ final class AppModel {
                     }
                 case .belongs:
                     if judged.renamesByItself, let name = judged.decision.proposedName,
-                       let newURL = renameInPlace(file, to: name, automatic: true, runID: runID, runTitle: title) {
+                       let newURL = renameInPlace(file, to: name, automatic: true, runID: runID, runTitle: title,
+                                                  provenance: judged.decision.provenance) {
                         renamed += 1
                         markReviewed(newURL)
                     } else if judged.decision.proposedName == nil {
@@ -1318,7 +1536,9 @@ final class AppModel {
         saveReviewedFiles()
         var parts = ["\(title): moved \(moved), renamed \(renamed)"]
         if !folderCheckFindings.isEmpty { parts.append("\(folderCheckFindings.count) to look at in Folders & Rules") }
+        if protectedSkipped > 0 { parts.append("skipped \(Self.count(protectedSkipped, "protected folder"))") }
         statusMessage = parts.joined(separator: "; ") + "." + (moved + renamed > 0 ? " Undo All is in Activity." : "")
+            + (stoppedBecause.map { " Stopped early. \($0) Check again later for the rest." } ?? "")
     }
 
     /// Moves a file Check This Folder wasn't sure about: your choice, so EchoNyla learns from it.
@@ -1411,40 +1631,137 @@ final class AppModel {
         statusMessage = undone == 0 ? "Nothing in that batch could be undone." : "Undid \(undone) change\(undone == 1 ? "" : "s")."
     }
 
-    // MARK: Deep Reorganize
+    // MARK: Never Touch
 
-    /// Adds a folder to go through, or (with `skip`) one Deep Reorganize must never touch.
-    func addReorganizeFolder(skip: Bool) {
-        let title = skip ? "Choose a folder Deep Reorganize must leave alone" : "Choose a folder for Deep Reorganize"
-        guard let url = chooseFolder(title: title, prompt: skip ? "Leave Alone" : "Add Folder") else { return }
-        addReorganizeFolder(url, skip: skip)
+    /// The check every automatic feature asks before it reads, renames or moves a file. Rebuilt when
+    /// your list changes; `freshProtector()` starts a run with nothing cached.
+    var protector: NeverTouch {
+        refreshProtectionIfStale()
+        if let neverTouchChecker { return neverTouchChecker }
+        let checker = NeverTouch(settings: neverTouch)
+        neverTouchChecker = checker
+        neverTouchCheckedAt = Date()
+        return checker
     }
 
-    func addReorganizeFolder(_ url: URL, skip: Bool) {
+    /// Folders can become projects (git init, a new CLAUDE.md) while EchoNyla runs for days, so the
+    /// shared check and the protected favorites are looked at again every five minutes. A run that
+    /// holds its own check (Deep Reorganize) keeps it.
+    private func refreshProtectionIfStale() {
+        guard Date().timeIntervalSince(neverTouchCheckedAt) > 300 else { return }
+        neverTouchCheckedAt = Date()
+        neverTouchChecker = nil
+        protectedFavoriteCache = nil
+    }
+
+    /// A new check for a run (Deep Reorganize, Clean Up), so projects made since are seen.
+    func freshProtector() -> NeverTouch {
+        neverTouchChecker = nil
+        protectedFavoriteCache = nil
+        return protector
+    }
+
+    /// Why EchoNyla must leave `url` alone, or nil.
+    func protection(for url: URL, isFolder: Bool? = nil) -> NeverTouchReason? {
+        protector.protection(for: url, isFolder: isFolder)
+    }
+
+    func isProtected(_ url: URL, isFolder: Bool? = nil) -> Bool {
+        protection(for: url, isFolder: isFolder) != nil
+    }
+
+    /// "Taxes is on your Never Touch list" or "EchoNyla has .git", for messages.
+    static func protectionText(_ reason: NeverTouchReason) -> String {
+        let name = URL(fileURLWithPath: reason.folder).lastPathComponent
+        switch reason {
+        case .listed: return "\(name) is on your Never Touch list"
+        case .automatic(_, let marker): return "\(name) has \(marker)"
+        }
+    }
+
+    /// True when files must not be sorted into `folder` by EchoNyla: it's inside a folder on your own
+    /// Never Touch list. A favorite inside a project EchoNyla found by itself may still get files.
+    func blocksSorting(into folder: URL) -> Bool {
+        protection(for: folder, isFolder: true)?.blocksSorting == true
+    }
+
+    /// Favorite folders that are inside a protected folder, by id, with why.
+    var protectedFavorites: [String: NeverTouchReason] {
+        _ = neverTouch.folders
+        refreshProtectionIfStale()
+        if let protectedFavoriteCache { return protectedFavoriteCache }
+        var protected: [String: NeverTouchReason] = [:]
+        for (id, url) in favoriteURLs {
+            if let reason = protector.protection(for: url, isFolder: true) { protected[id] = reason }
+        }
+        protectedFavoriteCache = protected
+        return protected
+    }
+
+    /// Keeps the project folders the checks came across, for the list in Folders & Rules.
+    func rememberProtectedFolders(from checker: NeverTouch? = nil) {
+        let discovered = (checker ?? protector).discovered
+        guard !discovered.isEmpty else { return }
+        var settings = neverTouch
+        if settings.remember(discovered) { neverTouch = settings }
+    }
+
+    /// Fills the found list from your favorites, and forgets found folders that are gone.
+    func refreshNeverTouchFound() {
+        _ = protectedFavorites
+        rememberProtectedFolders()
+        var settings = neverTouch
+        settings.forgetMissing()
+        if settings != neverTouch { neverTouch = settings }
+    }
+
+    func addNeverTouchFolder() {
+        guard let url = chooseFolder(title: "Choose a folder EchoNyla must never touch", prompt: "Never Touch") else { return }
+        addNeverTouchFolder(url)
+    }
+
+    func addNeverTouchFolder(_ url: URL) {
+        var settings = neverTouch
+        guard settings.add(url.path) else { return }
+        neverTouch = settings
+        statusMessage = "EchoNyla won't rename or move anything in \(url.lastPathComponent)."
+    }
+
+    func removeNeverTouchFolder(_ path: String) {
+        var settings = neverTouch
+        settings.remove(path)
+        neverTouch = settings
+    }
+
+    /// "Allow Anyway" (the folder isn't a project) or "Protect Again".
+    func setNeverTouchAllowed(_ path: String, _ allowed: Bool) {
+        var settings = neverTouch
+        settings.setAllowed(path, allowed)
+        neverTouch = settings
+    }
+
+    // MARK: Deep Reorganize
+
+    /// Adds a folder for Deep Reorganize to go through.
+    func addReorganizeFolder() {
+        guard let url = chooseFolder(title: "Choose a folder for Deep Reorganize", prompt: "Add Folder") else { return }
+        addReorganizeFolder(url)
+    }
+
+    func addReorganizeFolder(_ url: URL) {
         guard let bookmark = makeBookmark(url) else {
             userError = "Could not save that folder."
             return
         }
         let folder = ReorganizeFolder(path: url.standardizedFileURL.path, bookmarkData: bookmark)
-        if skip {
-            guard !reorganizeSkipFolders.contains(where: { $0.path == folder.path }) else { return }
-            reorganizeSkipFolders.append(folder)
-            persist(reorganizeSkipFolders, key: Keys.reorganizeSkipFolders)
-        } else {
-            guard !reorganizeFolders.contains(where: { $0.path == folder.path }) else { return }
-            reorganizeFolders.append(folder)
-            persist(reorganizeFolders, key: Keys.reorganizeFolders)
-        }
+        guard !reorganizeFolders.contains(where: { $0.path == folder.path }) else { return }
+        reorganizeFolders.append(folder)
+        persist(reorganizeFolders, key: Keys.reorganizeFolders)
     }
 
-    func removeReorganizeFolder(path: String, skip: Bool) {
-        if skip {
-            reorganizeSkipFolders.removeAll { $0.path == path }
-            persist(reorganizeSkipFolders, key: Keys.reorganizeSkipFolders)
-        } else {
-            reorganizeFolders.removeAll { $0.path == path }
-            persist(reorganizeFolders, key: Keys.reorganizeFolders)
-        }
+    func removeReorganizeFolder(path: String) {
+        reorganizeFolders.removeAll { $0.path == path }
+        persist(reorganizeFolders, key: Keys.reorganizeFolders)
     }
 
     var isReorganizing: Bool { reorganizeStatus == .running || reorganizeStatus == .paused }
@@ -1466,7 +1783,8 @@ final class AppModel {
             return url
         }
         let sources = reorganizeFolders.map(startAccess)
-        let skips = reorganizeSkipFolders.map(startAccess).map { $0.standardizedFileURL.path }
+        // Never Touch folders and project folders are left out, and never looked inside.
+        let checker = freshProtector()
         // Sort-into folders are where files go, so the files already in them are left alone.
         let targets = favoriteFolders.filter(\.isSortTarget).compactMap { resolve($0)?.standardizedFileURL.path }
         reorganizeItems = []
@@ -1475,6 +1793,7 @@ final class AppModel {
         reorganizeDuplicates = []
         reorganizeDone = 0
         reorganizeTotal = 0
+        reorganizeProtected = 0
         reorganizeSeconds = 0
         reorganizeTimeLeft = nil
         reorganizeStopped = false
@@ -1483,9 +1802,11 @@ final class AppModel {
         reorganizeRun = ReorganizeRun()
         saveReorganizeRun()
         reorganizeTask = Task {
-            let found = await Task.detached(priority: .utility) {
-                Self.reorganizeFiles(sources: sources, skip: skips, targets: targets)
+            let (found, protected) = await Task.detached(priority: .utility) {
+                Self.reorganizeFiles(sources: sources, protector: checker, targets: targets)
             }.value
+            reorganizeProtected = protected
+            rememberProtectedFolders(from: checker)
             // Files it already named, or that you approved or left as they are, aren't looked at again.
             let files = found.filter { !wasReviewed($0) }
             reorganizeSkipped = found.count - files.count
@@ -1525,15 +1846,19 @@ final class AppModel {
     }
 
     private func runReorganizeQueue() async {
-        let preparer = FilePreparer(readContents: readContents)
+        let preparer = FilePreparer(readContents: readContents, seesPictures: picturesWanted())
         let warm = warmUpModel()
         defer { withExtendedLifetime(warm) {} }
         while reorganizeStatus == .running, !reorganizeQueue.isEmpty {
             let file = reorganizeQueue.removeFirst()
             reorganizeCurrent = file.lastPathComponent
             let started = Date()
-            if fileManager.fileExists(atPath: file.path) {
-                await reorganize(file, prepared: await preparer.prepare(file, next: reorganizeQueue.first))
+            if fileManager.fileExists(atPath: file.path),
+               !(await reorganize(file, prepared: await preparer.prepare(file, next: reorganizeQueue.first))) {
+                reorganizeQueue.insert(file, at: 0)
+                reorganizeStatus = .paused
+                statusMessage = "Deep Reorganize paused. \(aiUnavailableReason ?? "No AI model can answer right now.") Resume it once that's fixed."
+                break
             }
             reorganizeSeconds += Date().timeIntervalSince(started)
             reorganizeDone += 1
@@ -1554,7 +1879,12 @@ final class AppModel {
     /// renamed when only the name is sure, otherwise left for you. A file whose name is already
     /// good and that fits no folder is done.
     /// An exact copy of a file already done isn't asked about again; it's listed with the duplicates.
-    private func reorganize(_ file: URL, prepared: PreparedFile) async {
+    /// False when no model could answer, so the file wasn't looked at (the run pauses).
+    @discardableResult
+    private func reorganize(_ file: URL, prepared: PreparedFile) async -> Bool {
+        // Claude paused (out of credits, offline) on a Mac without Apple Intelligence: pause the run
+        // with this file still waiting, rather than list every file left as unreadable.
+        guard aiReady else { return false }
         if reorganizeSameSize.contains(file.path) {
             let path = file.path
             if let print = await Task.detached(priority: .utility, operation: { Self.fingerprint(path) }).value {
@@ -1562,15 +1892,17 @@ final class AppModel {
                     reorganizeItems.append(ReorganizeItem(url: file, summary: "",
                                                           reason: "Same contents as “\(first)”, so it's listed with the duplicates.",
                                                           groupText: ""))
-                    return
+                    return true
                 }
                 reorganizeFingerprints[print] = file.lastPathComponent
             }
         }
         guard let judged = await judge(file, prepared: prepared) else {
             reorganizeItems.append(ReorganizeItem(url: file, summary: "", reason: "\(modelName) couldn't read this file.", groupText: ""))
-            return
+            return true
         }
+        // The watcher or you may have moved or renamed it while the model was thinking.
+        guard fileManager.fileExists(atPath: file.path) else { return true }
         let decision = judged.decision
         var current = file
         if autoMove, decision.isConfident, let id = decision.destinationID, let folder = resolvedURL(for: id),
@@ -1578,7 +1910,7 @@ final class AppModel {
             current = moved
             if judged.renamesByItself, let name = decision.proposedName, let newURL = reorganizeRename(current, to: name) {
                 markReviewed(newURL)
-                return
+                return true
             }
             if let name = decision.proposedName, name != current.lastPathComponent {
                 // It moved by itself, but its new name waits for you, so you can see it and approve it.
@@ -1586,10 +1918,10 @@ final class AppModel {
                 reorganizeItems.append(ReorganizeItem(url: current, proposedName: name, nameIsSure: judged.nameIsSure,
                                                       summary: decision.summary, reason: "Moved to \(folderName) by itself.",
                                                       renameSelected: judged.nameIsSure, groupText: "", movedTo: folderName))
-                return
+                return true
             }
             markReviewed(current)
-            return
+            return true
         }
         var renamed = false
         if judged.renamesByItself, let name = decision.proposedName, let newURL = reorganizeRename(current, to: name) {
@@ -1603,7 +1935,7 @@ final class AppModel {
             reorganizeSettled.append(ReorganizeItem(url: current, summary: decision.summary, reason: decision.reason,
                                                     groupText: [decision.summary, current.deletingPathExtension().lastPathComponent]
                                                         .joined(separator: " ")))
-            return
+            return true
         }
         let sure = autoMove == false && decision.isConfident
         reorganizeItems.append(ReorganizeItem(url: current, destinationID: decision.destinationID,
@@ -1612,15 +1944,20 @@ final class AppModel {
                                               moveSelected: sure && decision.destinationID != nil,
                                               renameSelected: proposed != nil && judged.nameIsSure,
                                               groupText: [decision.summary, decision.proposedName ?? ""].joined(separator: " ")))
+        return true
     }
 
+
     private func reorganizeMove(_ file: URL, into folder: URL) -> URL? {
+        // Checked again here: a folder may have joined Never Touch (or become a project) since the scan.
+        guard !isProtected(file, isFolder: false), !blocksSorting(into: folder) else { return nil }
         guard let receipt = try? move(file, into: folder) else { return nil }
         recordReorganize(receipt, renamed: false)
         return receipt.movedURL
     }
 
     private func reorganizeRename(_ file: URL, to name: String) -> URL? {
+        guard !isProtected(file, isFolder: false) else { return nil }
         guard let receipt = try? withAccess(to: file.deletingLastPathComponent(), { try mover.rename(file, to: name) }) else { return nil }
         recordReorganize(receipt, renamed: true)
         return receipt.movedURL
@@ -1701,6 +2038,7 @@ final class AppModel {
         statusMessage = "Deep Reorganize: moved \(run?.moved ?? 0), renamed \(run?.renamed ?? 0)"
             + (trashed > 0 ? ", put \(trashed) exact cop\(trashed == 1 ? "y" : "ies") in the Trash" : "")
             + "; \(reorganizeItems.count) waiting for you."
+            + (reorganizeProtected > 0 ? " Skipped \(Self.count(reorganizeProtected, "protected item"))." : "")
     }
 
     func setReorganizeMove(_ id: String, _ selected: Bool) {
@@ -1727,11 +2065,20 @@ final class AppModel {
     /// Approve All for names: renames every waiting file whose name is sure (or, with `sure` false,
     /// every one it isn't sure about). Folders still wait. It joins the run, so Undo All covers it.
     func approveReorganizeNames(sure: Bool) {
+        _ = freshProtector()
         guard !isReorganizing else { return }
         var renamed = 0
+        var leftProtected = 0
         for index in reorganizeItems.indices {
             let item = reorganizeItems[index]
-            guard let name = item.proposedName, item.nameIsSure == sure, let newURL = reorganizeRename(item.url, to: name) else { continue }
+            guard let name = item.proposedName, item.nameIsSure == sure else { continue }
+            if isProtected(item.url, isFolder: false) {
+                reorganizeItems[index].proposedName = nil
+                reorganizeItems[index].renameSelected = false
+                leftProtected += 1
+                continue
+            }
+            guard let newURL = reorganizeRename(item.url, to: name) else { continue }
             reorganizeItems[index].url = newURL
             reorganizeItems[index].proposedName = nil
             reorganizeItems[index].renameSelected = false
@@ -1743,6 +2090,7 @@ final class AppModel {
         saveReorganizeRun()
         saveReviewedFiles()
         statusMessage = "Renamed \(renamed) file\(renamed == 1 ? "" : "s"). Undo All puts the whole run back."
+            + (leftProtected > 0 ? " Left \(Self.count(leftProtected, "protected file")) alone." : "")
     }
 
     /// Leave As Is: the file keeps its name and place, and later runs skip it.
@@ -1781,10 +2129,17 @@ final class AppModel {
     /// Applies what you checked on the Reorganize page. It joins the run, so Undo All covers it too.
     func applyReorganizeChoices() {
         guard !isReorganizing else { return }
+        _ = freshProtector()
         var moved = 0
         var renamed = 0
+        var leftProtected = 0
         var done: Set<String> = []
         for item in reorganizeItems where item.moveSelected || item.renameSelected {
+            // Its folder joined Never Touch (or became a project) since the scan: it stays, untouched.
+            if isProtected(item.url, isFolder: false) {
+                leftProtected += 1
+                continue
+            }
             var current = item.url
             if item.renameSelected, let name = item.proposedName, let newURL = reorganizeRename(current, to: name) {
                 current = newURL
@@ -1808,11 +2163,18 @@ final class AppModel {
                 continue
             }
             let files = group.files.filter { fileManager.fileExists(atPath: $0.path) }
-            guard let parent = Self.mostCommonParent(files) else { continue }
+            let movable = files.filter { !isProtected($0, isFolder: false) }
+            leftProtected += files.count - movable.count
+            // No folder is made inside a protected folder, or for a group with nothing left to move.
+            guard let parent = Self.mostCommonParent(movable), !isProtected(parent, isFolder: true) else { continue }
             do {
                 let (folder, created) = try withAccess(to: parent) { try createOrFindFolder(named: name, in: parent) }
-                if created { reorganizeRun?.createdFolders.append(folder) }
-                for file in files where reorganizeMove(file, into: folder) != nil { moved += 1 }
+                var groupMoved = 0
+                for file in movable where reorganizeMove(file, into: folder) != nil { groupMoved += 1 }
+                moved += groupMoved
+                if created {
+                    if groupMoved > 0 { reorganizeRun?.createdFolders.append(folder) } else { removeFolderIfEmpty(folder) }
+                }
                 if group.makeFavorite, let bookmark = makeBookmark(folder),
                    !favoriteFolders.contains(where: { resolve($0)?.standardizedFileURL == folder.standardizedFileURL }) {
                     let favorite = FavoriteFolder(id: UUID().uuidString, name: folder.lastPathComponent, bookmarkData: bookmark,
@@ -1824,7 +2186,7 @@ final class AppModel {
             } catch {
                 userError = "Could not make the \(name) folder: \(error.localizedDescription)"
             }
-            let paths = Set(group.files.map(\.path))
+            let paths = Set(group.files.filter { !isProtected($0, isFolder: false) }.map(\.path))
             reorganizeItems.removeAll { paths.contains($0.id) }
         }
         reorganizeGroups.removeAll(where: \.isSelected)
@@ -1843,6 +2205,7 @@ final class AppModel {
         saveReviewedFiles()
         if aiReady { for id in newFavorites { learnFolder(id: id) } }
         statusMessage = "Moved \(moved), renamed \(renamed)" + (trashed > 0 ? ", put \(trashed) in the Trash" : "") + ". Undo All puts the whole run back."
+            + (leftProtected > 0 ? " Left \(Self.count(leftProtected, "protected file")) alone." : "")
     }
 
     /// Puts back every move and rename of the latest run, newest first. Folders it made go if
@@ -1878,31 +2241,46 @@ final class AppModel {
             : "Put back \(undone) changes. \(failed) couldn't be put back: those files had been moved or replaced since."
     }
 
-    /// Every file under `sources`, leaving out folders to skip, Sort-into folders (`targets`) inside
-    /// them, hidden files, app bundles, partial downloads and installers. At most `ReorganizeScope.fileLimit`.
-    nonisolated private static func reorganizeFiles(sources: [URL], skip: [String], targets: [String]) -> [URL] {
+    /// Every file under `sources`, leaving out protected folders (Never Touch, never looked inside),
+    /// Sort-into folders (`targets`) inside them, hidden files, app bundles, partial downloads and
+    /// installers. At most `ReorganizeScope.fileLimit`. Also says how many protected folders and
+    /// files were left out.
+    nonisolated private static func reorganizeFiles(sources: [URL], protector: NeverTouch, targets: [String]) -> (files: [URL], protected: Int) {
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
         var result: [URL] = []
         var seen: Set<String> = []
+        var protected = 0
         for source in sources {
             let sourcePath = source.standardizedFileURL.path
-            guard !ReorganizeScope.isInside(sourcePath, any: skip),
-                  let walker = FileManager.default.enumerator(at: source, includingPropertiesForKeys: keys,
+            if protector.isProtected(source, isFolder: true) {
+                protected += 1
+                continue
+            }
+            guard let walker = FileManager.default.enumerator(at: source, includingPropertiesForKeys: keys,
                                                               options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             while let url = walker.nextObject() as? URL {
                 let path = url.standardizedFileURL.path
                 let values = try? url.resourceValues(forKeys: Set(keys))
                 if values?.isDirectory == true {
-                    if ReorganizeScope.isInside(path, any: skip) || (path != sourcePath && targets.contains(path)) { walker.skipDescendants() }
+                    if protector.isProtected(url, isFolder: true) {
+                        protected += 1
+                        walker.skipDescendants()
+                    } else if path != sourcePath && targets.contains(path) {
+                        walker.skipDescendants()
+                    }
                     continue
                 }
                 guard values?.isRegularFile == true, !AutoMovePolicy.isIgnored(fileName: url.lastPathComponent),
                       seen.insert(path).inserted else { continue }
+                if protector.isProtected(url, isFolder: false) {
+                    protected += 1
+                    continue
+                }
                 result.append(url.standardizedFileURL)
-                if result.count >= ReorganizeScope.fileLimit { return result }
+                if result.count >= ReorganizeScope.fileLimit { return (result, protected) }
             }
         }
-        return result
+        return (result, protected)
     }
 
     nonisolated private static func mostCommonParent(_ files: [URL]) -> URL? {
@@ -2025,10 +2403,11 @@ final class AppModel {
 
     /// Approve All for the names Apple Intelligence isn't sure about (50 to 74): renames them all where they are.
     func approveUnsureCleanupNames() {
+        let checker = freshProtector()
         var receipts: [FileMoveReceipt] = []
         for index in cleanupRows.indices {
             let row = cleanupRows[index]
-            guard let name = row.proposedName, !row.nameIsSure else { continue }
+            guard let name = row.proposedName, !row.nameIsSure, !checker.isProtected(row.url, isFolder: false) else { continue }
             do {
                 let receipt = try withAccess(to: row.url.deletingLastPathComponent()) { try mover.rename(row.url, to: name) }
                 receipts.append(receipt)
@@ -2057,8 +2436,15 @@ final class AppModel {
         var receipts: [FileMoveReceipt] = []
         var createdFolders: [URL] = []
         var learned: [(String, String)] = []
+        // Checked again here: a folder may have joined Never Touch (or become a project) since the list was made.
+        let checker = freshProtector()
 
+        var leftProtected = 0
         for row in cleanupRows where (row.isSelected || row.renameSelected) && (!onlySure || row.bucket == .sure || row.nameIsSure) {
+            guard !checker.isProtected(row.url, isFolder: false) else {
+                leftProtected += 1
+                continue
+            }
             var source = row.url
             if row.renameSelected, let name = row.proposedName, !onlySure || row.bucket == .sure || row.nameIsSure {
                 do {
@@ -2074,7 +2460,8 @@ final class AppModel {
             }
             guard row.isSelected, !onlySure || row.bucket == .sure else { continue }
             let favoriteID = row.destinationID
-            guard let destination = row.chosenFolder ?? favoriteID.flatMap({ resolvedURL(for: $0) }) else { continue }
+            guard let destination = row.chosenFolder ?? favoriteID.flatMap({ resolvedURL(for: $0) }),
+                  checker.protection(for: destination, isFolder: true)?.blocksSorting != true else { continue }
             do {
                 let receipt = try move(source, into: destination)
                 receipts.append(receipt)
@@ -2085,7 +2472,7 @@ final class AppModel {
             }
         }
 
-        if !onlySure, !selectedGroupIDs.isEmpty, let parent = cleanupFolder {
+        if !onlySure, !selectedGroupIDs.isEmpty, let parent = cleanupFolder, !checker.isProtected(parent, isFolder: true) {
             for group in folderGroups where selectedGroupIDs.contains(group.id) {
                 guard let safeName = validFolderName(group.name) else {
                     userError = "Enter a valid name for the \(group.name) folder."
@@ -2098,13 +2485,16 @@ final class AppModel {
                     let (newFolder, wasCreated) = try createOrFindFolder(named: safeName, in: parent)
                     createdFolderURL = newFolder
                     folderWasCreated = wasCreated
-                    for file in group.files where fileManager.fileExists(atPath: file.path) {
+                    let present = group.files.filter { fileManager.fileExists(atPath: $0.path) }
+                    let movable = present.filter { !checker.isProtected($0, isFolder: false) }
+                    leftProtected += present.count - movable.count
+                    for file in movable {
                         let receipt = try move(file, into: newFolder)
                         groupReceipts.append(receipt)
                         receipts.append(receipt)
                         movedCount += 1
                     }
-                    if wasCreated && !groupReceipts.isEmpty { createdFolders.append(newFolder) }
+                    if wasCreated { if groupReceipts.isEmpty { removeFolderIfEmpty(newFolder) } else { createdFolders.append(newFolder) } }
                 } catch {
                     if folderWasCreated, let createdFolderURL {
                         if groupReceipts.isEmpty { removeFolderIfEmpty(createdFolderURL) } else { createdFolders.append(createdFolderURL) }
@@ -2124,7 +2514,8 @@ final class AppModel {
         var parts: [String] = []
         if movedCount > 0 { parts.append("Moved \(movedCount) item\(movedCount == 1 ? "" : "s")") }
         if renamedCount > 0 { parts.append("renamed \(renamedCount)") }
-        statusMessage = parts.isEmpty ? "Nothing was changed." : parts.joined(separator: ", ") + ". Undo Last Move reverses all of it."
+        let protectedNote = leftProtected > 0 ? " Left \(Self.count(leftProtected, "protected file")) alone." : ""
+        statusMessage = (parts.isEmpty ? "Nothing was changed." : parts.joined(separator: ", ") + ". Undo Last Move reverses all of it.") + protectedNote
     }
 
     /// Clean Up's clutter goes to the Trash only after an explicit, separate confirmation. Undo Last Move brings it back.
@@ -2182,6 +2573,12 @@ final class AppModel {
         folderGroups = []
         aiGroups = []
         selectedGroupIDs = []
+        cleanupProtectedCount = 0
+        // Never Touch: a protected folder is left alone, and protected files in it are left out.
+        let checker = freshProtector()
+        cleanupProtection = checker.protection(for: folder, isFolder: true)
+        defer { rememberProtectedFolders(from: checker) }
+        if cleanupProtection != nil { return }
 
         do {
             let urls = try fileManager.contentsOfDirectory(
@@ -2198,6 +2595,10 @@ final class AppModel {
                 guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
                       values.isRegularFile == true,
                       values.isSymbolicLink != true else { continue }
+                if checker.isProtected(url, isFolder: false) {
+                    cleanupProtectedCount += 1
+                    continue
+                }
 
                 if isDownloads,
                    let trashSuggestion = policy.suggestion(
@@ -2237,13 +2638,16 @@ final class AppModel {
     }
 
     /// Starts Apple Intelligence on the files on screen, replacing any review still running.
-    func askAIAboutCleanup() {
+    /// `fresh`: Ask Again, so Claude looks at the files anew instead of reusing what it said this session.
+    func askAIAboutCleanup(fresh: Bool = false) {
+        if fresh { for row in cleanupRows { forgetClaudeAnswers(for: row.url) } }
         stopCleanupReview()
         let run = cleanupReviewRun
         cleanupReview = Task { await reviewCleanupWithAI(run: run) }
     }
 
-    private func stopCleanupReview() {
+    /// Stop on the Clean Up page: what's been looked at stays.
+    func stopCleanupReview() {
         cleanupReview?.cancel()
         cleanupReview = nil
         cleanupReviewRun += 1
@@ -2259,11 +2663,10 @@ final class AppModel {
         let unplaced = cleanupRows.filter { !$0.hasTarget }
         let placed = cleanupRows.filter(\.hasTarget)
         let candidates = Array((unplaced + placed).prefix(40))
-        let label = modelName
         var factsByPath: [String: FileFacts] = [:]
         for (number, row) in candidates.enumerated() {
             guard cleanupReviewRun == run else { return }
-            cleanupProgress = "\(label) is looking at \(number + 1) of \(candidates.count)…"
+            cleanupProgress = "\(modelName) is looking at \(number + 1) of \(candidates.count)…"
             let facts = await FileInspector.facts(for: row.url, readContents: readContents)
             factsByPath[row.id] = facts
             let answer = await judge(row.url, facts: facts)
@@ -2272,7 +2675,7 @@ final class AppModel {
             let decision = judged.decision
             if !cleanupRows[index].hasTarget, let destinationID = decision.destinationID {
                 cleanupRows[index].destinationID = destinationID
-                cleanupRows[index].suggestionReason = "\(label): \(decision.reason)" + (decision.isConfident ? "" : " (a guess; check it)")
+                cleanupRows[index].suggestionReason = "\(Self.answeredBy(decision.provenance)): \(decision.reason)" + (decision.isConfident ? "" : " (a guess; check it)")
                 cleanupRows[index].isSelected = decision.isConfident
                 cleanupRows[index].bucket = decision.isConfident ? .sure : .guess
             }
@@ -2300,9 +2703,9 @@ final class AppModel {
         var lines: [String] = []
         for (number, url) in files.enumerated() {
             let facts = factsByPath[url.path] ?? FileFacts(fileName: url.lastPathComponent)
-            var line = "\(number + 1). \(TextTools.redactLongNumbers(url.lastPathComponent)) (\(facts.kind.label))"
+            var line = "\(number + 1). \(TextTools.redactLongNumbers(TextTools.promptLine(url.lastPathComponent))) (\(facts.kind.label))"
             if let host = facts.downloadedFrom.first { line += ", from \(host)" }
-            let text = TextTools.collapseWhitespace(facts.text)
+            let text = TextTools.promptLine(facts.text)
             if !text.isEmpty { line += ": " + TextTools.redactLongNumbers(String(text.prefix(140))) }
             lines.append(line)
         }
@@ -2310,14 +2713,15 @@ final class AppModel {
             + "\n\nGroup only files that belong to one specific, named thing: one trip, one class or course project, one event, "
             + "one move, one case. Never group by a broad category like school, finance, work, documents or receipts, and never "
             + "by file type or date. Each group needs at least \(aiGroupMinimum) files. Most files belong to no group; leave them out."
-        if let answer = try? await OnDeviceModel.groups(prompt), cleanupReviewRun == run, cleanupFolder == folder {
+        if let routed = await askGroups(prompt), cleanupReviewRun == run, cleanupFolder == folder {
+            let by = Self.answeredBy(routed.provenance)
             let texts = files.map { url in url.lastPathComponent + " " + (factsByPath[url.path]?.text ?? "") }
-            let checked = GroupCheck.validate(answer.map { (name: $0.name, members: $0.files) }, fileCount: files.count,
+            let checked = GroupCheck.validate(routed.value.groups.map { (name: $0.name, members: $0.files) }, fileCount: files.count,
                                               minimumSize: aiGroupMinimum, memberTexts: texts)
             aiGroups = checked.map { proposal in
                 let members = proposal.indexes.map { files[$0] }
                 return FolderGroup(id: "ai-" + proposal.name.lowercased(), name: proposal.name,
-                                   reason: "Apple Intelligence sees these \(members.count) files as one project.", files: members)
+                                   reason: "\(by) sees these \(members.count) files as one project.", files: members)
             }
         }
         refreshFolderGroups()
@@ -2350,10 +2754,10 @@ final class AppModel {
         let run = searchRun
         Task {
             var request = SpotlightQuery.fallbackRequest(from: clean)
-            var usedAI = false
-            if aiReady, let understood = try? await OnDeviceModel.search(clean, today: Self.todayText()), !understood.isEmpty {
-                request = understood
-                usedAI = true
+            var searchedBy: String?
+            if let understood = await understand(clean) {
+                request = understood.request
+                searchedBy = understood.by
             }
             guard let query = SpotlightQuery.make(request) else {
                 isSearching = false
@@ -2371,7 +2775,7 @@ final class AppModel {
             }
             searchResults = results
             isSearching = false
-            searchNote = Self.describe(request, usedAI: usedAI, count: results.count)
+            searchNote = Self.describe(request, searchedBy: searchedBy, count: results.count)
         }
     }
 
@@ -2402,9 +2806,7 @@ final class AppModel {
         let clean = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return [] }
         var request = SpotlightQuery.fallbackRequest(from: clean)
-        if aiReady, let understood = try? await OnDeviceModel.search(clean, today: Self.todayText()), !understood.isEmpty {
-            request = understood
-        }
+        if let understood = await understand(clean) { request = understood.request }
         guard let query = SpotlightQuery.make(request) else { return [] }
         let results = await FileSearcher().run(query, limit: limit)
         let more = understoodFiles(matching: request, besides: Set(results.map(\.id)), limit: max(0, limit - results.count))
@@ -2419,7 +2821,8 @@ final class AppModel {
         return formatter.string(from: Date())
     }
 
-    static func describe(_ request: FileSearchRequest, usedAI: Bool, count: Int) -> String {
+    /// `searchedBy`: the model that turned the words into a search, or nil for the simple search.
+    static func describe(_ request: FileSearchRequest, searchedBy: String?, count: Int) -> String {
         var parts: [String] = []
         if !request.words.isEmpty { parts.append("words: " + request.words.joined(separator: ", ")) }
         if request.screenshotsOnly { parts.append("screenshots") }
@@ -2428,7 +2831,7 @@ final class AppModel {
         if let to = request.toDay { parts.append("to \(to)") }
         if let source = request.source { parts.append("downloaded from “\(source)”") }
         let found = count == 0 ? "Nothing found" : "\(count) file\(count == 1 ? "" : "s")"
-        let how = usedAI ? "Apple Intelligence searched for" : "Searched for"
+        let how = searchedBy.map { "\($0) searched for" } ?? "Searched for"
         return "\(found). \(how) \(parts.joined(separator: " · "))."
     }
 
@@ -2443,12 +2846,16 @@ final class AppModel {
         let homes = [fileManager.urls(for: .documentDirectory, in: .userDomainMask).first, desktopDirectoryURL].compactMap { $0 }
         var folders: [SetupSuggestions.Folder] = []
         var counts: [String: Int] = [:]
+        let checker = freshProtector()
+        defer { rememberProtectedFolders(from: checker) }
         for parent in homes {
             let children = (try? fileManager.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
                                                                  options: [.skipsHiddenFiles])) ?? []
             for child in children {
                 guard let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
                       values.isDirectory == true, values.isPackage != true else { continue }
+                // Protected folders (Never Touch) are never offered as places to sort files into.
+                if checker.isProtected(child, isFolder: true) { continue }
                 let files = snapshots(of: child)
                 counts[child.path] = files.count
                 folders.append(SetupSuggestions.Folder(path: child.path, name: child.lastPathComponent, fileCount: files.count,
@@ -2472,7 +2879,7 @@ final class AppModel {
         for candidate in setupCandidates {
             let names = snapshots(of: candidate.url).map { URL(fileURLWithPath: $0.path).lastPathComponent }
             let prompt = SetupSuggestions.notePrompt(folderName: candidate.url.lastPathComponent, fileNames: names)
-            let draft = try? await OnDeviceModel.folderNote(prompt)
+            let draft = await askFolderNote(prompt)?.value
             guard let index = setupCandidates.firstIndex(where: { $0.id == candidate.id }) else { continue }
             setupCandidates[index].isDrafting = false
             if setupCandidates[index].note.isEmpty, let note = draft.flatMap(SetupSuggestions.cleanNote) {
@@ -2579,22 +2986,27 @@ final class AppModel {
     }
 
     func createOrFindFolder(named name: String, in parent: URL) throws -> (URL, Bool) {
+        // An existing folder is used only when it's a real folder (not a link to somewhere else)
+        // that isn't protected (Never Touch). Otherwise the first free "Name 2", "Name 3"... is used,
+        // or reused when an earlier run made it.
+        func reusable(_ url: URL) -> Bool {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey])
+            return values?.isDirectory == true && values?.isSymbolicLink != true && values?.isPackage != true
+                && !isProtected(url, isFolder: true)
+        }
         var candidate = parent.appendingPathComponent(name, isDirectory: true)
-        if fileManager.fileExists(atPath: candidate.path) {
-            var isDirectory: ObjCBool = false
-            if fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory), isDirectory.boolValue { return (candidate, false) }
-            var suffix = 2
-            repeat {
-                candidate = parent.appendingPathComponent("\(name) \(suffix)", isDirectory: true)
-                suffix += 1
-            } while fileManager.fileExists(atPath: candidate.path)
+        var suffix = 2
+        while fileManager.fileExists(atPath: candidate.path) {
+            if reusable(candidate) { return (candidate, false) }
+            candidate = parent.appendingPathComponent("\(name) \(suffix)", isDirectory: true)
+            suffix += 1
         }
         try fileManager.createDirectory(at: candidate, withIntermediateDirectories: false)
         return (candidate, true)
     }
 
     func validFolderName(_ value: String) -> String? {
-        let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = TextTools.removingInvisibles(value).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name != ".", name != "..",
               !name.contains("/"), !name.contains("\\"), !name.contains(":") else { return nil }
         return name

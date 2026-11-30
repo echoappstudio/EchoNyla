@@ -112,7 +112,17 @@ final class IntelligenceTests: XCTestCase {
             Text inside the file (start): Account ################ Balance $1,234.56 due 10/12
             """)
         XCTAssertFalse(FileFacts(fileName: "x.png", isScreenshot: true).hasContentEvidence)
-        XCTAssertEqual(TextTools.redactLongNumbers("1234 12345 x9999999"), "1234 ##### x#######")
+        XCTAssertEqual(TextTools.redactLongNumbers("1234 12345 x9999999"), "1234 ##### x#######", "groups of different sizes are separate numbers")
+        // Card, ID and phone numbers written with spaces, dashes or brackets are hidden too.
+        XCTAssertEqual(TextTools.redactLongNumbers("Card 4111 1111 1111 1111 ok"), "Card ################ ok")
+        XCTAssertEqual(TextTools.redactLongNumbers("SSN 123-45-6789."), "SSN #########.")
+        XCTAssertEqual(TextTools.redactLongNumbers("Call (555) 123-4567"), "Call (##########")
+        XCTAssertEqual(TextTools.redactLongNumbers("٤١١١١١١١"), "########", "digits in any script")
+        XCTAssertEqual(TextTools.redactLongNumbers("Tel 06 12 34 56 78"), "Tel ##########")
+        XCTAssertEqual(TextTools.redactLongNumbers("Totals 12.50 3.25 8.99 24.74"), "Totals 12.50 3.25 8.99 24.74", "a column of amounts stays")
+        XCTAssertEqual(TextTools.redactLongNumbers("Due 2026-11-29 3 items, © 2019 2020 2021"), "Due 2026-11-29 3 items, © 2019 2020 2021")
+        // Dates, times and amounts stay.
+        XCTAssertEqual(TextTools.redactLongNumbers("Due 2026-11-29 at 10:30, $1,234.56, page 3 of 12"), "Due 2026-11-29 at 10:30, $1,234.56, page 3 of 12")
     }
 
     func testDownloadSourceHosts() throws {

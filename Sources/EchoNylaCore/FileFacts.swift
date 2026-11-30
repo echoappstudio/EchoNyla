@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 /// Broad file kinds, from the file extension.
 public enum FileKind: String, Codable, Sendable, CaseIterable {
@@ -93,12 +94,12 @@ public struct FileFacts: Equatable, Sendable {
     /// The facts as Apple Intelligence sees them. Long numbers (account, card, order and phone
     /// numbers) are hidden, and the text is shortened.
     public func promptText(textLimit: Int = 1_200) -> String {
-        var lines = ["File name: \(TextTools.redactLongNumbers(fileName))", "Kind: \(kind.label)"]
+        var lines = ["File name: \(TextTools.redactLongNumbers(TextTools.promptLine(fileName)))", "Kind: \(kind.label)"]
         if isScreenshot { lines.append("macOS marks this as a screenshot.") }
         if let pageCount { lines.append("Pages: \(pageCount)") }
         if !downloadedFrom.isEmpty { lines.append("Downloaded from: \(downloadedFrom.joined(separator: ", "))") }
-        if !imageLabels.isEmpty { lines.append("The image shows: \(imageLabels.joined(separator: ", "))") }
-        if !names.isEmpty { lines.append("Names in it: \(TextTools.redactLongNumbers(names.joined(separator: ", ")))") }
+        if !imageLabels.isEmpty { lines.append("The image shows: \(TextTools.promptLine(imageLabels.joined(separator: ", ")))") }
+        if !names.isEmpty { lines.append("Names in it: \(TextTools.redactLongNumbers(TextTools.promptLine(names.joined(separator: ", "))))") }
         if let language { lines.append("Language: \(language)") }
         let cleanText = TextTools.collapseWhitespace(text)
         if !cleanText.isEmpty {
@@ -125,21 +126,114 @@ public enum TextTools {
         return cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    /// Replaces runs of 5 or more digits with # signs, so account and card numbers never reach the model.
-    public static func redactLongNumbers(_ text: String, minimumRun: Int = 5) -> String {
-        var result = ""
-        var run = ""
-        for character in text {
-            if character.isASCII, character.isNumber {
-                run.append(character)
-            } else {
-                result += run.count >= minimumRun ? String(repeating: "#", count: run.count) : run
-                run = ""
-                result.append(character)
-            }
+    /// Hides account, card, phone and ID numbers so they never reach the model: a run of 5 or more
+    /// digits, or digits broken up by spaces, dashes, dots, slashes or brackets ("4111 1111 1111 1111",
+    /// "123-45-6789", "(555) 123-4567") that come to 9 or more in all, become # signs. Dates
+    /// ("2026-11-29") and amounts ("1,234.56") stay. Digits in any script count.
+    public static func redactLongNumbers(_ text: String, minimumRun: Int = 5, minimumSpread: Int = 9) -> String {
+        let characters = Array(text)
+        let separators: Set<Character> = [" ", "-", ".", "/", "(", ")", "\u{2010}", "\u{2011}", "\u{2013}", "\u{00A0}"]
+        // A digit with a mark on it ("4" plus an accent) or a superscript is still a digit.
+        func isDigit(_ character: Character) -> Bool {
+            guard let first = character.unicodeScalars.first else { return false }
+            return first.properties.numericType == .decimal || first.properties.numericType == .digit
         }
-        result += run.count >= minimumRun ? String(repeating: "#", count: run.count) : run
+        var result = ""
+        var index = 0
+        while index < characters.count {
+            guard isDigit(characters[index]) else {
+                result.append(characters[index])
+                index += 1
+                continue
+            }
+            // The whole number: digit groups joined by at most two separators in a row.
+            var cursor = index, end = index, digits = 0, run = 0, longestRun = 0
+            var groups: [Int] = []
+            while cursor < characters.count {
+                if isDigit(characters[cursor]) {
+                    digits += 1
+                    run += 1
+                    longestRun = max(longestRun, run)
+                    cursor += 1
+                    end = cursor
+                    if cursor == characters.count || !isDigit(characters[cursor]) { groups.append(run) }
+                    continue
+                }
+                var gap = cursor
+                while gap < characters.count, gap - cursor < 2, separators.contains(characters[gap]) { gap += 1 }
+                guard gap > cursor, gap < characters.count, isDigit(characters[gap]) else { break }
+                // A plain space joins only groups of the same size ("4111 1111", "06 12"), or follows a
+                // bracket ("(555) 123"): a column of amounts ("12.50 3.25 8.99") is separate numbers.
+                let between = characters[cursor..<gap]
+                if between.allSatisfy({ $0 == " " || $0 == "\u{00A0}" }) {
+                    var next = gap
+                    while next < characters.count, isDigit(characters[next]) { next += 1 }
+                    guard run >= 2, next - gap == run else { break }
+                } else if between.contains(" ") || between.contains("\u{00A0}"), !between.contains(")") {
+                    break
+                }
+                run = 0
+                cursor = gap
+            }
+            // Dates, years and short counts ("2026-11-29 3 items", "2019 2020 2021", "5 10 15 20")
+            // aren't account numbers: groups of one or two digits and years, with a year among them
+            // or at most four groups.
+            let span = String(characters[index..<end])
+            let spread = digits >= minimumSpread && !Self.looksLikeDatesOrCounts(span, groups: groups)
+            if longestRun >= minimumRun || spread {
+                result += String(repeating: "#", count: digits)
+            } else {
+                result += String(characters[index..<end])
+            }
+            index = end
+        }
         return result
+    }
+
+    private static func looksLikeDatesOrCounts(_ span: String, groups: [Int]) -> Bool {
+        let numbers = span.split(whereSeparator: { !$0.isNumber }).map(String.init)
+        let isYear: (String) -> Bool = { $0.count == 4 && ($0.hasPrefix("19") || $0.hasPrefix("20")) }
+        guard numbers.allSatisfy({ $0.count <= 2 || isYear($0) }) else { return false }
+        return numbers.contains(where: isYear) || numbers.count <= 4
+    }
+
+    /// The text without control, format (zero-width, right-to-left override) or other invisible
+    /// characters, which could disguise a name or a message.
+    public static func removingInvisibles(_ text: String) -> String {
+        var kept = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\t" || scalar == "\r" { kept.append(" "); continue }
+            // Joiners stay: emoji like 👨‍👩‍👧 and Persian or Indic names need them.
+            if scalar == "\u{200C}" || scalar == "\u{200D}" { kept.append(scalar); continue }
+            if CharacterSet.controlCharacters.contains(scalar) { continue }
+            kept.append(scalar)
+        }
+        return String(kept)
+    }
+
+    /// An ending macOS knows as a file type ("command", "pdf", "app"), so adding it would change what
+    /// the file is. Words and numbers after a dot ("Smith.Jones", "v1.2") aren't.
+    public static func isKnownExtension(_ ending: String) -> Bool {
+        guard !ending.isEmpty, ending.count <= 12, ending.allSatisfy({ $0.isLetter || $0.isNumber }),
+              ending.contains(where: \.isLetter) else { return false }
+        guard let type = UTType(filenameExtension: ending) else { return false }
+        return !type.isDynamic
+    }
+
+    /// Folder endings macOS shows as an app or a package rather than a folder.
+    static let bundleExtensions: Set<String> = ["app", "bundle", "framework", "plugin", "kext", "pkg", "mpkg", "photoslibrary",
+                                                "rtfd", "workflow", "action", "prefpane", "saver", "appex", "xpc", "playground",
+                                                "xcodeproj", "xcworkspace", "lproj", "scptd", "band", "logicx", "fcpbundle", "key", "pages", "numbers"]
+
+    /// "Denver trip.app" would show up as a broken app, not a folder.
+    public static func looksLikeBundle(_ name: String) -> Bool {
+        bundleExtensions.contains(URL(fileURLWithPath: name).pathExtension.lowercased())
+    }
+
+    /// A name made safe to put on one line of a prompt: a file name with line breaks in it can't
+    /// pose as more lines.
+    public static func promptLine(_ text: String) -> String {
+        collapseWhitespace(removingInvisibles(text))
     }
 
     public static func collapseWhitespace(_ text: String) -> String {

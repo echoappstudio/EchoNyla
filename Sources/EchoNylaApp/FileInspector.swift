@@ -9,17 +9,37 @@ import QuickLookThumbnailing
 import Speech
 import Vision
 
-/// A file's facts and its picture (only on macOS 27 and later, and only when its words don't say
-/// enough), read before asking the model.
+/// A file's facts and its picture, read before asking the model. The picture is there only when
+/// the model that will answer can look at it (Apple's on macOS 27 and later, or a Claude model that
+/// takes pictures) and the file's words don't say enough (`PictureNeed`). Apple gets the CGImage,
+/// Claude the same picture as JPEG or PNG bytes.
 struct PreparedFile: @unchecked Sendable {
     let facts: FileFacts
     let picture: CGImage?
     let captured: Date?
 
-    static func read(_ url: URL, readContents: Bool) async -> PreparedFile {
+    init(facts: FileFacts, picture: CGImage?, captured: Date?) {
+        self.facts = facts
+        self.picture = picture
+        self.captured = captured
+    }
+
+    static func read(_ url: URL, readContents: Bool, seesPictures: Bool) async -> PreparedFile {
         let facts = await FileInspector.facts(for: url, readContents: readContents)
-        let picture = OnDeviceModel.seesPictures && PictureNeed.wanted(facts) ? await FileInspector.picture(for: url, readContents: readContents) : nil
-        return PreparedFile(facts: facts, picture: picture, captured: FileInspector.creationDate(of: url))
+        return await make(url, facts: facts, readContents: readContents, seesPictures: seesPictures)
+    }
+
+    /// For facts already read: adds the picture (when wanted) away from the main thread.
+    static func make(_ url: URL, facts: FileFacts, readContents: Bool, seesPictures: Bool) async -> PreparedFile {
+        let picture = seesPictures && PictureNeed.wanted(facts) ? await FileInspector.picture(for: url, readContents: readContents) : nil
+        let box = ImageBox(image: picture)
+        return await Task.detached(priority: .userInitiated) {
+            PreparedFile(facts: facts, picture: box.image, captured: FileInspector.creationDate(of: url))
+        }.value
+    }
+
+    private struct ImageBox: @unchecked Sendable {
+        let image: CGImage?
     }
 }
 
@@ -28,10 +48,12 @@ struct PreparedFile: @unchecked Sendable {
 @MainActor
 final class FilePreparer {
     private let readContents: Bool
+    private let seesPictures: Bool
     private var ahead: (url: URL, task: Task<PreparedFile, Never>)?
 
-    init(readContents: Bool) {
+    init(readContents: Bool, seesPictures: Bool) {
         self.readContents = readContents
+        self.seesPictures = seesPictures
     }
 
     /// `url`, read (or waited for, if it was read ahead), and starts reading `next`.
@@ -44,8 +66,9 @@ final class FilePreparer {
 
     private func start(_ url: URL) -> Task<PreparedFile, Never> {
         let readContents = readContents
+        let seesPictures = seesPictures
         return Task.detached(priority: .userInitiated) {
-            await PreparedFile.read(url, readContents: readContents)
+            await PreparedFile.read(url, readContents: readContents, seesPictures: seesPictures)
         }
     }
 }
@@ -141,7 +164,7 @@ enum FileInspector {
         return thumbnail.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 
-    /// A picture of the file for Apple Intelligence: the image itself, a PDF's first page, or
+    /// A picture of the file for the model: the image itself, a PDF's first page, or
     /// macOS's Quick Look preview of a document, presentation, spreadsheet or video. Nil for text
     /// and code (their words are already read) and when "Look inside files" is off.
     static func picture(for url: URL, readContents: Bool) async -> CGImage? {

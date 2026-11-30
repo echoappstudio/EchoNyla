@@ -330,8 +330,12 @@ struct IconAction: View {
 }
 
 struct PrivacyFooter: View {
+    @Environment(AppModel.self) private var model
+
     var body: some View {
-        Label("Your files are read and sorted on this Mac only. Nothing is uploaded, and nothing is ever deleted.", systemImage: "lock.shield")
+        Label(model.claudeSettings.isOn && model.aiEnabled
+              ? "Your files are sorted on this Mac. With Claude on, details of the files it looks at are sent to Anthropic. Nothing is ever deleted."
+              : "Your files are read and sorted on this Mac only. Nothing is uploaded, and nothing is ever deleted.", systemImage: "lock.shield")
             .font(.footnote)
             .foregroundStyle(.secondary)
     }
@@ -362,9 +366,11 @@ struct ErrorLabel: View {
     }
 }
 
-/// Shows Apple Intelligence's state in one line.
+/// Shows the AI's state in one line: which model answers and where it runs. `compact` (the
+/// menu-bar panel) adds Claude's status line only while Claude is paused.
 struct IntelligenceStatus: View {
     @Environment(AppModel.self) private var model
+    var compact = false
 
     var body: some View {
         if let reason = model.aiUnavailableReason {
@@ -372,10 +378,23 @@ struct IntelligenceStatus: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-        } else {
-            Label("\(model.modelName) is on, running on this Mac only.", systemImage: "sparkles")
+        } else if case .readyToTest = model.claudeStatus {
+            Label("Claude was paused. The next file tries it again.", systemImage: "sparkles")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if model.claudeAnswers {
+            Label("Using \(model.modelName). File details are sent to Anthropic.", systemImage: "sparkles")
                 .font(.caption)
                 .foregroundStyle(NylaStyle.brass)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Label("Apple Intelligence is on, running on this Mac only.", systemImage: "sparkles")
+                .font(.caption)
+                .foregroundStyle(NylaStyle.brass)
+        }
+        if compact, model.aiEnabled, model.claudeIsPaused {
+            ClaudeStatusLine(compact: true)
         }
     }
 }
@@ -506,6 +525,7 @@ struct ActivityRow: View {
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                ProvenanceLine(provenance: entry.provenance)
                 tagLine
                 if entry.kind == .suggested {
                     buttons

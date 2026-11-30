@@ -207,10 +207,11 @@ public struct SuggestionWhy: Equatable, Sendable {
         self.detail = detail
     }
 
-    public static func appleIntelligence(reason: String?, isSure: Bool) -> SuggestionWhy {
+    /// `model`: which model gave the reason ("Apple Intelligence", or a Claude model's name).
+    public static func appleIntelligence(reason: String?, isSure: Bool, model: String = "Apple Intelligence") -> SuggestionWhy {
         let said = reason.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
-        let base = said.map { "Apple Intelligence: \($0)" } ?? "Apple Intelligence read the file."
-        return SuggestionWhy(label: "Apple Intelligence",
+        let base = said.map { "\(model): \($0)" } ?? "\(model) read the file."
+        return SuggestionWhy(label: model,
                              detail: base + (isSure ? "" : " It isn't sure, so the file waits for you."))
     }
 
@@ -242,6 +243,9 @@ public struct SuggestionWhy: Equatable, Sendable {
         }
         if text.hasPrefix("Matches "), text.hasSuffix(" wording") { return SuggestionWhy(label: "Name match", detail: text) }
         if text.hasPrefix("Apple Intelligence: ") { return SuggestionWhy(label: "Apple Intelligence", detail: text) }
+        if text.lowercased().hasPrefix("claude"), let colon = text.range(of: ": "), text.distance(from: text.startIndex, to: colon.lowerBound) <= 40 {
+            return SuggestionWhy(label: String(text[..<colon.lowerBound]), detail: text)
+        }
         return nil
     }
 }
