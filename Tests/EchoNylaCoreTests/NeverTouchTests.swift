@@ -328,4 +328,28 @@ final class NeverTouchTests: XCTestCase {
         try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(text.utf8).write(to: url)
     }
+
+    // What the 3.7.3 run on Documents renamed: test data next to its generator, and a Codex task's work folder.
+    func testFoldersWithCodeOrAScriptsFolderAreProjects() throws {
+        try write("Documents/cascade-pest-wildlife/scripts/generate_cascade.py", "open('input/Square_Transactions_2020_2022.csv')")
+        let data = try file("Documents/cascade-pest-wildlife/input/Square_Transactions_2020_2022.csv")
+        try write("Documents/Codex/2026-11-10/tiktok/work/render.py", "frames = ['f0.jpg', 'f20.jpg']")
+        let frame = try file("Documents/Codex/2026-11-10/tiktok/work/f0.jpg")
+        let output = try file("Documents/Codex/2026-11-10/tiktok/outputs/final.mp4")
+        let never = checker()
+        XCTAssertEqual(never.protection(for: data), .automatic(folder: path("Documents/cascade-pest-wildlife"), marker: "scripts"))
+        XCTAssertEqual(never.protection(for: frame), .automatic(folder: path("Documents/Codex/2026-11-10/tiktok/work"), marker: NeverTouch.codeMarker))
+        XCTAssertNil(never.protection(for: output), "a finished render beside the work folder can still get a name")
+        // A scripts folder with no code in it, and a loose script in Documents itself, protect nothing.
+        try file("Documents/Talk/scripts/opening lines.txt")
+        XCTAssertNil(never.protection(for: try file("Documents/Talk/notes.pdf")))
+        try write("Documents/rename.py", "print('hi')")
+        XCTAssertNil(never.protection(for: try file("Documents/report.pdf")))
+    }
+
+    func testBuildCachesKeepTheirNames() {
+        for name in ["Darwin-3GWKO0H5V25VH.swiftmodule", "Foundation-ABC.pcm", "module.modulemap", "main.d", "analysis.ipynb"] {
+            XCTAssertTrue(KeepsItsName.applies(to: name), name)
+        }
+    }
 }

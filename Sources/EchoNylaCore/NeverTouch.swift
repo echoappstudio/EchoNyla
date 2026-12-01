@@ -289,19 +289,31 @@ public final class NeverTouch: @unchecked Sendable {
         if let index = listed.firstIndex(where: { Self.isInside(key, $0) }) {
             return .listed(folder: settings.folders.indices.contains(index) ? Self.normalized(settings.folders[index]) : listed[index])
         }
+        // The nearest folder with a marker protects the file. A folder that's only a guess (code,
+        // a website, linked pages) inside a real project (.git, package.json…) gives way to that
+        // project, so Never Touch shows "App" rather than "App/Sources".
         var current = folderItself ? path : Self.parent(of: path)
+        var guess: (folder: String, marker: String)?
         while let folder = current {
             if isStop(folder) { break }
             let folderKey = folder.lowercased()
             if !isGuarded(folderKey), !allowed.contains(folderKey), let marker = marker(in: folder) {
-                lock.lock()
-                discoveredFolders[folder] = marker
-                lock.unlock()
-                return .automatic(folder: folder, marker: marker)
+                if !Self.guessedMarkers.contains(marker) { return found(folder, marker) }
+                if guess == nil { guess = (folder, marker) }
             }
             current = Self.parent(of: folder)
         }
-        return nil
+        return guess.map { found($0.folder, $0.marker) }
+    }
+
+    /// Markers that are a judgement from what a folder holds, not a project file.
+    static let guessedMarkers: Set<String> = [webMarker, linkedPagesMarker, codeMarker, "scripts", "src"]
+
+    private func found(_ folder: String, _ marker: String) -> NeverTouchReason {
+        lock.lock()
+        discoveredFolders[folder] = marker
+        lock.unlock()
+        return .automatic(folder: folder, marker: marker)
     }
 
     public func isProtected(_ url: URL, isFolder: Bool? = nil) -> Bool {
@@ -394,8 +406,26 @@ public final class NeverTouch: @unchecked Sendable {
         // course or a site): renaming any of them breaks the links. A page that only links out
         // to the web doesn't count, so a folder of single saved pages can still be tidied.
         if linksToNeighbours(in: folder, names: names) { return linkedPagesMarker }
+        // Scripts and programs find their files by name: a folder with code in it, or a scripts or
+        // src folder with code, is a project even without a package.json or .git (a test data set
+        // with its generator, a Codex task's work folder).
+        if names.contains(where: { codeExtensions.contains(($0 as NSString).pathExtension.lowercased()) }) { return codeMarker }
+        for name in names where codeFolderNames.contains(name.lowercased()) {
+            if let inside = try? fileManager.contentsOfDirectory(atPath: folder + "/" + name),
+               inside.contains(where: { codeExtensions.contains(($0 as NSString).pathExtension.lowercased()) }) {
+                return name
+            }
+        }
         return nil
     }
+
+    /// What a folder with code in it shows in the UI ("has code files").
+    public static let codeMarker = "code files"
+    /// Programs and scripts (not web pages or settings, which have their own checks).
+    static let codeExtensions: Set<String> = ["bash", "c", "cpp", "cs", "go", "ipynb", "java", "js", "kt", "lua", "m", "mjs",
+                                              "php", "pl", "py", "rb", "rs", "sh", "swift", "ts", "zsh"]
+    /// Folders that hold a project's code.
+    static let codeFolderNames: Set<String> = ["scripts", "src"]
 
     /// What a folder of linked pages shows in the UI ("has linked web pages").
     public static let linkedPagesMarker = "linked web pages"
@@ -453,6 +483,8 @@ public enum KeepsItsName {
         "lock", "lua", "m", "map", "mjs", "mm", "mts", "o", "otf", "php", "pl", "plist", "properties", "ps1", "py", "pyc",
         "pyd", "pyi", "pyo", "rb", "rs", "sass", "scss", "sh", "so", "svelte", "swift", "toml", "ts", "tsx", "ttf", "vue",
         "wasm", "whl", "woff", "woff2", "xcconfig", "xml", "yaml", "yml", "zsh",
+        // Build caches: compilers look these up by name.
+        "d", "dia", "ipynb", "modulemap", "pcm", "swiftdoc", "swiftinterface", "swiftmodule", "swiftsourceinfo",
     ]
     /// Names (without the ending) that stay, whatever the ending: README.md, LICENSE, index.html…
     static let stems: Set<String> = [
